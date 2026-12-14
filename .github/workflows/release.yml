@@ -50,9 +50,12 @@ jobs:
       sha256: ${{ steps.package.outputs.sha256 }}
       md5: ${{ steps.package.outputs.md5 }}
     steps:
+      # Full history and tags: plan compares <Version> with tags on this commit's history and the
+      # parent commit's <Version>, and fetches a release's tag created after this checkout.
       - uses: actions/checkout@v7
         with:
           fetch-depth: 0
+          fetch-tags: true
 
       - uses: actions/setup-dotnet@v6
         with:

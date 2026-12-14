@@ -157,7 +157,7 @@ class PlanTests(unittest.TestCase):
             self.released(github=None, listed=("1.0.1.0",), sections={})
 
     def test_a_published_release_without_its_tag_fails(self):
-        with self.assertRaisesRegex(release.ReleaseError, "tag v1.0.1 does not"):
+        with self.assertRaisesRegex(release.ReleaseError, "tag v1.0.1 is missing even after fetching"):
             release.plan("1.0.1", ["v1.0.0"], ["1.0.0.0"], self.sections, COMPLETE)
 
     def test_a_draft_another_run_is_publishing_still_needs_a_release(self):
@@ -180,6 +180,23 @@ class PlanTests(unittest.TestCase):
         self.assertTrue(result["manifestNeeded"])
         listed = self.released(tag_commit="x" * 40, listed=("1.0.1.0", "1.0.0.0"), publishing=True)
         self.assertFalse(listed["publishNeeded"])
+
+    def test_a_delayed_bump_ignores_versions_tagged_on_later_commits(self):
+        # 1.0.3 was published from a later commit before this 1.0.2 commit's run planned.
+        sections = {"1.0.2": "Two."}
+        result = release.plan("1.0.2", ["v1.0.1", "v1.0.3"], ["1.0.1.0"], sections,
+                              ancestors=["v1.0.1"], parent="1.0.1", head=HEAD, publishing=True)
+        self.assertTrue(result["releaseNeeded"] and result["manifestNeeded"])
+        with self.assertRaisesRegex(release.ReleaseError, "not above tag v1.0.3 in this commit's history"):
+            release.plan("1.0.2", ["v1.0.1", "v1.0.3"], ["1.0.1.0"], sections,
+                         ancestors=["v1.0.1", "v1.0.3"], parent="1.0.1")
+
+    def test_version_must_not_drop_below_the_parent_commit(self):
+        sections = {"1.0.2": "Two.", "1.0.3": "Three."}
+        result = release.plan("1.0.3", ["v1.0.1"], ["1.0.1.0"], sections, ancestors=["v1.0.1"], parent="1.0.3")
+        self.assertTrue(result["releaseNeeded"])
+        with self.assertRaisesRegex(release.ReleaseError, "below the parent commit's 1.0.3"):
+            release.plan("1.0.2", ["v1.0.1"], ["1.0.1.0"], sections, ancestors=["v1.0.1"], parent="1.0.3")
 
     def test_bump_without_changelog_fails(self):
         with self.assertRaisesRegex(release.ReleaseError, "no '## 1.0.2' section"):

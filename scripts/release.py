@@ -141,17 +141,22 @@ def tag_versions(tags: list) -> list:
 
 
 def plan(version: str, tags: list, listed: list, sections: dict, release: dict | None = None,
-         tag_commit: str | None = None, head: str | None = None, publishing: bool = False) -> dict:
+         tag_commit: str | None = None, head: str | None = None, publishing: bool = False,
+         ancestors: list | None = None, parent: str | None = None) -> dict:
     """Decide what publishing must do for VERSION.
 
-    tags are git tag names, listed the manifest's four-part versions, sections the CHANGELOG
+    tags are all git tag names, listed the manifest's four-part versions, sections the CHANGELOG
     sections, release the GitHub release for v<version> as {"assets": [names], "isDraft": bool}
-    or None, tag_commit the commit the tag points at, and head the commit being built.
+    or None, tag_commit the commit the tag points at, head the commit being built, ancestors the
+    tags on head's history (all tags when None), and parent the <Version> of head's first parent.
+
+    A new version must be above every version tagged in head's history and listed in head's
+    manifest, and must not be below parent. Tags on later commits are ignored, so a delayed run
+    for 1.0.2 still publishes after 1.0.3; the catalog keeps versions in order.
 
     A release is needed when the tag, the published release, or one of its two assets is missing.
     A draft, which another run creates while it uploads assets, still needs a release; publishing
-    waits for it. A new tag requires a CHANGELOG section and a version above every tagged and
-    listed one. An existing tag whose release is incomplete is repaired only from its own commit,
+    waits for it. A new tag requires a CHANGELOG section. An existing tag whose release is incomplete is repaired only from its own commit,
     so with publishing a tag elsewhere fails. A complete release needs nothing, whichever commit
     its tag names, so a later commit with the same version only adds a missing catalog entry. A
     manifest update is needed whenever the catalog lacks the version.
@@ -160,7 +165,8 @@ def plan(version: str, tags: list, listed: list, sections: dict, release: dict |
     tagged = tag in tags
     draft = release is not None and bool(release.get("isDraft"))
     if release is not None and not draft and not tagged:
-        raise ReleaseError(f"release {tag} exists but tag {tag} does not; fix the release by hand")
+        raise ReleaseError(f"release {tag} is published but tag {tag} is missing even after fetching it; "
+                           "fix the release by hand")
     missing = [name for name in release_assets(version) if release is None or name not in release.get("assets", [])]
     in_manifest = f"{version}.0" in listed
     tag_at_head = tagged and tag_commit is not None and tag_commit == head
@@ -173,12 +179,15 @@ def plan(version: str, tags: list, listed: list, sections: dict, release: dict |
     if result["releaseNeeded"] or not in_manifest:
         section_for(sections, version)
     if not tagged:
-        previous = [(version_tuple(v), f"tag v{v}") for v in tag_versions(tags)]
+        history = tag_versions(tags if ancestors is None else ancestors)
+        previous = [(version_tuple(v), f"tag v{v}") for v in history]
         previous += [(version_tuple(v)[:3], f"manifest {v}") for v in listed]
         newer = [label for value, label in previous if value >= version_tuple(version)]
         if newer:
-            raise ReleaseError(f"version {version} has no tag but is not above {', '.join(sorted(newer))}; "
-                               "bump <Version> in the csproj")
+            raise ReleaseError(f"version {version} has no tag but is not above {', '.join(sorted(newer))} "
+                               "in this commit's history; bump <Version> in the csproj")
+        if parent and version_tuple(version) < version_tuple(parent):
+            raise ReleaseError(f"<Version> {version} is below the parent commit's {parent}; bump it instead")
     if publishing and result["releaseRepair"] and not tag_at_head:
         state = f"is missing {', '.join(missing)}" if release is not None else "does not exist"
         raise ReleaseError(f"tag {tag} points at {tag_commit or 'an unknown commit'}, not the commit being built "
@@ -287,8 +296,8 @@ def live_checks(evidence_dir: Path, plugin_dir: Path) -> int:
     return len(checks)
 
 
-def git(*args: str) -> str:
-    return subprocess.run(["git", "-C", str(ROOT), *args], capture_output=True, text=True, check=True).stdout.strip()
+def git(*args: str, cwd: Path = ROOT) -> str:
+    return subprocess.run(["git", "-C", str(cwd), *args], capture_output=True, text=True, check=True).stdout.strip()
 
 
 def github_release(tag: str, repo: str) -> dict | None:
@@ -303,8 +312,32 @@ def github_release(tag: str, repo: str) -> dict | None:
     return {"assets": [asset["name"] for asset in data.get("assets", [])], "isDraft": bool(data.get("isDraft"))}
 
 
-def git_tags() -> list:
-    return git("tag", "--list", "v*").split()
+def git_tags(cwd: Path = ROOT, merged: str | None = None) -> list:
+    """Return local v* tags, or only those on merged's history."""
+    return git("tag", "--list", "v*", *(["--merged", merged] if merged else []), cwd=cwd).split()
+
+
+def repository_tags(tag: str, release: dict | None, cwd: Path = ROOT) -> list:
+    """Return local tags, first fetching tag when its release is published but the checkout predates it.
+
+    GitHub creates a release's tag when it publishes the release, possibly after this checkout.
+    """
+    tags = git_tags(cwd)
+    if release is not None and not release.get("isDraft") and tag not in tags:
+        subprocess.run(["git", "-C", str(cwd), "fetch", "--quiet", "--no-tags", "origin",
+                        f"+refs/tags/{tag}:refs/tags/{tag}"], capture_output=True, text=True)
+        tags = git_tags(cwd)
+    return tags
+
+
+def parent_version(cwd: Path = ROOT) -> str | None:
+    """Return the csproj <Version> of HEAD's first parent, or None without a parent or version."""
+    result = subprocess.run(["git", "-C", str(cwd), "show", f"HEAD^:{CSPROJ.relative_to(ROOT).as_posix()}"],
+                            capture_output=True, text=True)
+    try:
+        return read_project(result.stdout)["version"] if result.returncode == 0 else None
+    except (ReleaseError, ElementTree.ParseError):
+        return None
 
 
 def write_outputs(values: dict) -> None:
@@ -344,12 +377,12 @@ def main(argv: list) -> int:
     elif command == "plan" and args in ([], ["--publishing"]):
         listed = manifest_versions(json.loads(MANIFEST.read_text()))
         sections = changelog_sections(CHANGELOG.read_text()) if CHANGELOG.exists() else {}
-        tag, tags = f"v{project['version']}", git_tags()
-        tagged = tag in tags
+        tag = f"v{project['version']}"
         release = github_release(tag, os.environ.get("GITHUB_REPOSITORY", DEFAULT_REPO))
-        tag_commit = git("rev-list", "-n", "1", f"refs/tags/{tag}") if tagged else None
+        tags = repository_tags(tag, release)
+        tag_commit = git("rev-list", "-n", "1", f"refs/tags/{tag}") if tag in tags else None
         result = plan(project["version"], tags, listed, sections, release, tag_commit, git("rev-parse", "HEAD"),
-                      publishing=bool(args))
+                      publishing=bool(args), ancestors=git_tags(merged="HEAD"), parent=parent_version())
         print(json.dumps(result, indent=2))
         write_outputs(result)
     elif command == "notes" and len(args) == 3:

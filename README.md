@@ -301,8 +301,10 @@ catalog updates.
    opens the release notes.
 3. Open a pull request. CI runs the release tooling and .NET tests, packages the
    ZIP, live-checks the files extracted from it on a disposable Jellyfin server,
-   and dry-runs the release notes and catalog entry in the job summary. It fails if the version
-   has no CHANGELOG section or is not above every released version.
+   and dry-runs the release notes and catalog entry in the job summary. It fails
+   if the version has no CHANGELOG section, is not above every version tagged in
+   the commit's history, or is below the previous commit's version. A delayed run
+   still publishes its version after a later one; the catalog stays in order.
 4. Merge. On `main`, the workflow tags `v<version>`, creates the GitHub release
    with the tested ZIP and `SHA256SUMS.txt`, and commits the
    [`manifest.json`](manifest.json) entry with the uploaded ZIP's MD5 checksum.
