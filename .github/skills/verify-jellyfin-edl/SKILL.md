@@ -19,7 +19,7 @@ Run every command from the repository root. Paths below are relative to it.
 ```bash
 python3 .github/skills/verify-jellyfin-edl/scripts/verify.py test
 python3 .github/skills/verify-jellyfin-edl/scripts/verify.py run
-python3 .github/skills/verify-jellyfin-edl/scripts/verify.py run --plugin-dir artifacts/plugins/Jellyfin.Plugin.Edl
+python3 .github/skills/verify-jellyfin-edl/scripts/verify.py run --plugin-dir artifacts/packages/Jellyfin.Plugin.Edl
 ```
 
 Exit codes are 0 for pass, 1 for fail, 2 for a missing prerequisite, and 64 for usage. Exit 2 is not a pass.

@@ -279,7 +279,10 @@ Create a distributable plugin zip:
 ./scripts/package-plugin.sh
 ```
 
-This writes output to `artifacts/packages/Jellyfin.Plugin.Edl.zip`.
+This writes output to `artifacts/packages/Jellyfin.Plugin.Edl.zip`, with its files
+in `artifacts/packages/Jellyfin.Plugin.Edl/`. The ZIP is byte-reproducible: the
+same commit and .NET SDK give the same bytes. Entries are sorted, use mode 0644,
+and carry the HEAD commit time, or `SOURCE_DATE_EPOCH` when set.
 
 Stop services:
 
@@ -307,8 +310,10 @@ catalog updates.
 If a step failed partway, run the workflow manually on `main` (**Actions →
 Release → Run workflow**). A missing catalog entry is added from the existing
 release asset. A tag without a release, or a release missing its ZIP or
-`SHA256SUMS.txt`, is completed with the newly tested files, but only when the
-tag points at the commit being built; existing assets are never replaced. Each
+`SHA256SUMS.txt`, is completed, but only when the tag points at the commit being
+built. Existing assets are never replaced. A missing `SHA256SUMS.txt` is derived
+from the published ZIP if it holds the tested DLL. A missing ZIP is uploaded
+only if the rebuilt one matches the published checksum. Each
 step skips work that is already done, so rerunning is safe.
 `python3 scripts/release.py --help` lists the steps it automates.
 

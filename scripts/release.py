@@ -12,6 +12,9 @@ Usage:
   release.py sums FILE...                 print SHA256SUMS.txt lines for FILE...
   release.py md5 FILE                     print the MD5 of FILE, as the catalog checksum
   release.py test-count TRX               print the passed test count; fail on any failed or skipped test
+  release.py reconcile VERSION VERIFIED_DIR PUBLISHED_DIR UPLOAD_DIR
+                                          copy into UPLOAD_DIR the assets a release with the assets in
+                                          PUBLISHED_DIR still needs; never replaces a published asset
   release.py live-check EVIDENCE_DIR PLUGIN_DIR
                                           print the passed live HTTP check count; fail unless the run
                                           deployed exactly the files in PLUGIN_DIR
@@ -21,7 +24,6 @@ Errors exit 1 with a message on stderr.
 """
 from __future__ import annotations
 
-import hashlib
 import json
 import os
 import re
@@ -31,6 +33,8 @@ import xml.etree.ElementTree as ElementTree
 from datetime import datetime, timezone
 from pathlib import Path
 
+from release_assets import DLL_NAME, SUMS_NAME, AssetError, digest, reconcile, sums_lines
+
 ROOT = Path(__file__).resolve().parents[1]
 CSPROJ = ROOT / "src" / "Jellyfin.Plugin.Edl" / "Jellyfin.Plugin.Edl.csproj"
 MANIFEST = ROOT / "manifest.json"
@@ -39,8 +43,6 @@ PLUGIN_GUID = "8b8e1f77-94f8-4e8f-8eaf-c7a8d8bb8d80"
 PLUGIN_NAME = "EDL Sidecar API"
 ASSET_PREFIX = "Jellyfin.Plugin.Edl"
 DEFAULT_REPO = "Editarr-EDL/jellyfin-edl"
-SUMS_NAME = "SHA256SUMS.txt"
-DLL_NAME = "Jellyfin.Plugin.Edl.dll"
 DEPLOYED_DLL_CHECK = "deployed DLL is this build"
 VERSION_RE = re.compile(r"^\d+\.\d+\.\d+$")
 HEADING_RE = re.compile(r"^##\s+\[?v?(\d+\.\d+\.\d+)\]?(?:\s.*)?$")
@@ -225,19 +227,6 @@ def manifest_entry(project: dict, version: str, zip_path: Path, published_at: st
             "changelog": changelog}
 
 
-def digest(path: Path, algorithm: str) -> str:
-    hasher = hashlib.new(algorithm)
-    with open(path, "rb") as handle:
-        for chunk in iter(lambda: handle.read(1 << 20), b""):
-            hasher.update(chunk)
-    return hasher.hexdigest()
-
-
-def sums_lines(paths: list) -> str:
-    """Return lines in `shasum -a 256` format: digest, two spaces, file name."""
-    return "".join(f"{digest(Path(path), 'sha256')}  {Path(path).name}\n" for path in paths)
-
-
 def trx_passed(text: str) -> int:
     """Return the passed count from a TRX file, failing unless every executed test passed and none was skipped."""
     counters = next((node for node in ElementTree.fromstring(text).iter() if node.tag.endswith("Counters")), None)
@@ -343,6 +332,10 @@ def main(argv: list) -> int:
         print(digest(Path(args[0]), "md5"))
     elif command == "test-count" and len(args) == 1:
         print(trx_passed(Path(args[0]).read_text()))
+    elif command == "reconcile" and len(args) == 4:
+        result = reconcile(asset_name(args[0]), *(Path(arg) for arg in args[1:]))
+        print(json.dumps(result, indent=2))
+        write_outputs(result)
     elif command == "live-check" and len(args) == 2:
         print(live_checks(Path(args[0]), Path(args[1])))
     else:
@@ -354,6 +347,6 @@ def main(argv: list) -> int:
 if __name__ == "__main__":
     try:
         sys.exit(main(sys.argv[1:]))
-    except (ReleaseError, OSError, ValueError) as error:
+    except (ReleaseError, AssetError, OSError, ValueError) as error:
         print(f"release.py: {error}", file=sys.stderr)
         sys.exit(1)

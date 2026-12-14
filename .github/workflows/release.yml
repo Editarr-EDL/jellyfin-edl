@@ -53,7 +53,7 @@ jobs:
           dotnet-version: 10.0.x
 
       - name: Unit-test the release tooling
-        run: python3 -m unittest scripts/test_release.py
+        run: python3 -m unittest discover -s scripts -p 'test_*.py'
 
       # Fails when <Version> needs a release but lacks a CHANGELOG section, when a new <Version>
       # is not above every release, and, before publishing, when an incomplete release's tag
@@ -213,8 +213,11 @@ jobs:
           path: dist
 
       # Creates the tag and release, or completes an existing one. An existing tag must point at
-      # this commit, and an existing asset is never replaced; it must equal the verified file.
+      # this commit. Published assets are never replaced: release.py reconcile derives a missing
+      # SHA256SUMS.txt from a published ZIP holding the tested DLL, and uploads the tested ZIP
+      # only if a published SHA256SUMS.txt lists its checksum.
       - name: Create or complete the GitHub release
+        id: release
         if: needs.verify.outputs.release-needed == 'true'
         run: |
           tag_args=(--target "$GITHUB_SHA")
@@ -230,37 +233,37 @@ jobs:
             gh release create "$TAG" "dist/$ZIP" dist/SHA256SUMS.txt "${tag_args[@]}" \
               --title "Jellyfin EDL Plugin $TAG" \
               --notes-file dist/release-notes.md
+            echo "zipSource=verified" >> "$GITHUB_OUTPUT"
             echo "Created release $TAG with the verified files." | tee -a "$GITHUB_STEP_SUMMARY"
             exit 0
           fi
-          existing="$(gh release view "$TAG" --json assets --jq '.assets[].name')"
-          upload=()
+          mkdir -p existing
+          gh release view "$TAG" --json assets --jq '.assets[].name' > existing-assets.txt
           for asset in "$ZIP" SHA256SUMS.txt; do
-            if grep -qxF "$asset" <<< "$existing"; then
+            if grep -qxF "$asset" existing-assets.txt; then
               gh release download "$TAG" --pattern "$asset" --dir existing
-              if ! cmp -s "existing/$asset" "dist/$asset"; then
-                echo "::error::Release $TAG already has a different $asset; not replacing it."
-                exit 1
-              fi
-            else
-              upload+=("dist/$asset")
             fi
           done
+          python3 scripts/release.py reconcile "$VERSION" dist existing upload
+          shopt -s nullglob
+          upload=(upload/*)
           if [ "${#upload[@]}" -gt 0 ]; then
             gh release upload "$TAG" "${upload[@]}"
           fi
           echo "Completed release $TAG; uploaded: ${upload[*]:-nothing}." | tee -a "$GITHUB_STEP_SUMMARY"
 
-      # A new release must serve the exact verified ZIP. An earlier release keeps its own asset,
-      # which then supplies the catalog checksum.
+      # A ZIP uploaded by this run must be the exact verified ZIP. A ZIP published earlier keeps
+      # its own bytes, which then supply the catalog checksum.
       - name: Check the published asset
         id: asset
+        env:
+          ZIP_SOURCE: ${{ steps.release.outputs.zipSource }}
         run: |
           gh release download "$TAG" --pattern "$ZIP" --pattern SHA256SUMS.txt --dir published
           (cd published && sha256sum --check --strict SHA256SUMS.txt)
           sha256="$(sha256sum "published/$ZIP" | cut -d ' ' -f 1)"
           md5="$(md5sum "published/$ZIP" | cut -d ' ' -f 1)"
-          if [ "$RELEASE_NEEDED" = true ] && { [ "$sha256" != "$VERIFIED_SHA256" ] || [ "$md5" != "$VERIFIED_MD5" ]; }; then
+          if [ "$ZIP_SOURCE" = verified ] && { [ "$sha256" != "$VERIFIED_SHA256" ] || [ "$md5" != "$VERIFIED_MD5" ]; }; then
             echo "::error::Published $ZIP ($sha256, $md5) is not the verified build ($VERIFIED_SHA256, $VERIFIED_MD5)"
             exit 1
           fi
