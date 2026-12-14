@@ -9,6 +9,11 @@ Usage:
   release.py notes VERSION TESTS CHECKS   render the GitHub release notes
   release.py manifest VERSION ZIP PUBLISHED_AT [--dry-run]
                                           add VERSION to manifest.json unless it is already listed
+  release.py entry VERSION ZIP PUBLISHED_AT
+                                          print the catalog entry for VERSION as JSON
+  release.py apply-entry ENTRY_JSON MANIFEST
+                                          add the entry in ENTRY_JSON to MANIFEST in version order;
+                                          no change if listed identically, an error if listed otherwise
   release.py sums FILE...                 print SHA256SUMS.txt lines for FILE...
   release.py md5 FILE                     print the MD5 of FILE, as the catalog checksum
   release.py test-count TRX               print the passed test count; fail on any failed or skipped test
@@ -208,13 +213,23 @@ def utc_timestamp(value: str) -> str:
 
 
 def add_manifest_entry(text: str, entry: dict) -> tuple:
-    """Return (new manifest text, changed) with entry first in versions; unchanged if its version is listed."""
+    """Return (new manifest text, changed) with entry added to versions, which stay newest first.
+
+    The entry goes before the first listed version below it, so releases that finish out of order
+    still list in version order. An identical entry already listed changes nothing; a different
+    entry for the same version raises ReleaseError instead of replacing what the catalog serves.
+    """
     manifest = json.loads(text)
-    plugin = manifest_plugin(manifest)
-    versions = plugin.setdefault("versions", [])
-    if any(existing.get("version") == entry["version"] for existing in versions):
-        return text, False
-    versions.insert(0, entry)
+    versions = manifest_plugin(manifest).setdefault("versions", [])
+    for existing in versions:
+        if existing.get("version") == entry["version"]:
+            if existing != entry:
+                raise ReleaseError(f"manifest.json already lists {entry['version']} with different data: "
+                                   f"{json.dumps(existing)} instead of {json.dumps(entry)}")
+            return text, False
+    key = version_tuple(entry["version"])
+    at = next((i for i, existing in enumerate(versions) if version_tuple(existing["version"]) < key), len(versions))
+    versions.insert(at, entry)
     return json.dumps(manifest, indent=2, ensure_ascii=False) + "\n", True
 
 
@@ -225,6 +240,13 @@ def manifest_entry(project: dict, version: str, zip_path: Path, published_at: st
             "sourceUrl": f"https://github.com/{repo}/releases/download/v{version}/{asset_name(version)}",
             "checksum": digest(zip_path, "md5"), "timestamp": utc_timestamp(published_at),
             "changelog": changelog}
+
+
+def release_entry(project: dict, version: str, zip_path: str, published_at: str) -> dict:
+    """Build VERSION's catalog entry from this checkout's CHANGELOG and csproj and the published ZIP."""
+    changelog = catalog_changelog(changelog_sections(CHANGELOG.read_text()), version)
+    return manifest_entry(project, version, Path(zip_path), published_at, changelog,
+                          os.environ.get("GITHUB_REPOSITORY", DEFAULT_REPO))
 
 
 def trx_passed(text: str) -> int:
@@ -299,6 +321,14 @@ def main(argv: list) -> int:
         print(__doc__)
         return 0 if argv else 64
     command, args = argv[0], argv[1:]
+    if command == "apply-entry" and len(args) == 2:
+        # Reads no project files, so a copy of this script can edit a manifest in any checkout.
+        manifest = Path(args[1])
+        text, changed = add_manifest_entry(manifest.read_text(), json.loads(Path(args[0]).read_text()))
+        if changed:
+            manifest.write_text(text)
+        print(json.dumps({"changed": changed}))
+        return 0
     project = read_project(CSPROJ.read_text())
     if command == "version" and not args:
         print(json.dumps(project, indent=2))
@@ -317,10 +347,10 @@ def main(argv: list) -> int:
     elif command == "notes" and len(args) == 3:
         sections = changelog_sections(CHANGELOG.read_text())
         print(render_notes(args[0], sections, int(args[1]), int(args[2]), project["jellyfin"]), end="")
+    elif command == "entry" and len(args) == 3:
+        print(json.dumps(release_entry(project, *args), indent=2, ensure_ascii=False))
     elif command == "manifest" and len(args) in (3, 4) and args[3:] in ([], ["--dry-run"]):
-        changelog = catalog_changelog(changelog_sections(CHANGELOG.read_text()), args[0])
-        entry = manifest_entry(project, args[0], Path(args[1]), args[2], changelog,
-                               os.environ.get("GITHUB_REPOSITORY", DEFAULT_REPO))
+        entry = release_entry(project, *args[:3])
         text, changed = add_manifest_entry(MANIFEST.read_text(), entry)
         if changed and not args[3:]:
             MANIFEST.write_text(text)

@@ -270,25 +270,16 @@ jobs:
           echo "published-at=$(gh release view "$TAG" --json publishedAt --jq .publishedAt)" >> "$GITHUB_OUTPUT"
           echo "Published $ZIP: SHA-256 $sha256, MD5 $md5" | tee -a "$GITHUB_STEP_SUMMARY"
 
+      # The entry comes from this verified commit and the published asset. The push script then
+      # reapplies it to the latest main on every attempt instead of rebasing generated JSON, so
+      # concurrent release runs each land their entry, in version order.
       - name: Add the version to the plugin catalog
         env:
           PUBLISHED_AT: ${{ steps.asset.outputs.published-at }}
         run: |
-          python3 scripts/release.py manifest "$VERSION" "published/$ZIP" "$PUBLISHED_AT"
-          if git diff --quiet -- manifest.json; then
-            echo "manifest.json already lists $VERSION." | tee -a "$GITHUB_STEP_SUMMARY"
-            exit 0
-          fi
+          mkdir -p artifacts
+          python3 scripts/release.py entry "$VERSION" "published/$ZIP" "$PUBLISHED_AT" > artifacts/catalog-entry.json
+          cat artifacts/catalog-entry.json
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git commit --quiet -m "Offer plugin $VERSION in the Jellyfin catalog" -- manifest.json
-          for attempt in 1 2 3; do
-            if git push origin HEAD:main; then
-              echo "Pushed the catalog entry for $VERSION to main ($(git rev-parse HEAD))." | tee -a "$GITHUB_STEP_SUMMARY"
-              exit 0
-            fi
-            echo "Push attempt $attempt was rejected; rebasing onto origin/main."
-            git pull --rebase origin main
-          done
-          echo "::error::Could not push the catalog entry for $VERSION; run the workflow again on main."
-          exit 1
+          scripts/push-catalog-entry.sh artifacts/catalog-entry.json 2>&1 | tee -a "$GITHUB_STEP_SUMMARY"

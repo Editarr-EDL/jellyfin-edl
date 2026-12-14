@@ -238,9 +238,36 @@ class ManifestTests(unittest.TestCase):
     def test_repository_manifest_round_trips_byte_for_byte(self):
         text = release.MANIFEST.read_text()
         listed = release.manifest_versions(json.loads(text))
-        entry = {"version": listed[0]}
+        entry = json.loads(text)[0]["versions"][0]
+        self.assertEqual(entry["version"], listed[0])
         self.assertEqual(release.add_manifest_entry(text, entry), (text, False))
         self.assertEqual(json.dumps(json.loads(text), indent=2, ensure_ascii=False) + "\n", text)
+
+    def test_entries_stay_newest_first_whatever_order_releases_finish(self):
+        def entry(version):
+            return {"version": version, "targetAbi": "12.0.0.0", "changelog": version}
+
+        start = json.dumps([{"guid": release.PLUGIN_GUID, "versions": [entry("1.0.0.0")]}], indent=2) + "\n"
+        orders = (["1.0.2.0", "1.0.1.0", "1.0.10.0"], ["1.0.1.0", "1.0.10.0", "1.0.2.0"],
+                  ["1.0.10.0", "1.0.2.0", "1.0.1.0"])
+        results = set()
+        for order in orders:
+            text = start
+            for version in order:
+                text, changed = release.add_manifest_entry(text, entry(version))
+                self.assertTrue(changed)
+            self.assertEqual([v["version"] for v in json.loads(text)[0]["versions"]],
+                             ["1.0.10.0", "1.0.2.0", "1.0.1.0", "1.0.0.0"])
+            results.add(text)
+        self.assertEqual(len(results), 1)
+        older, changed = release.add_manifest_entry(start, entry("0.9.0.0"))
+        self.assertEqual([v["version"] for v in json.loads(older)[0]["versions"]], ["1.0.0.0", "0.9.0.0"])
+
+    def test_a_listed_version_with_different_data_is_a_conflict(self):
+        text, _ = release.add_manifest_entry(json.dumps(MANIFEST, indent=2) + "\n", self.entry())
+        changed_entry = {**self.entry(), "checksum": "0" * 32}
+        with self.assertRaisesRegex(release.ReleaseError, "already lists 1.2.3.0 with different data"):
+            release.add_manifest_entry(text, changed_entry)
 
     def test_unknown_plugin_fails(self):
         with self.assertRaisesRegex(release.ReleaseError, "must list plugin"):

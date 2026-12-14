@@ -306,6 +306,8 @@ catalog updates.
 4. Merge. On `main`, the workflow tags `v<version>`, creates the GitHub release
    with the tested ZIP and `SHA256SUMS.txt`, and commits the
    [`manifest.json`](manifest.json) entry with the uploaded ZIP's MD5 checksum.
+   If another release pushes to `main` first, the entry is reapplied to the
+   latest `main` and retried, keeping `versions` newest first.
 
 If a step failed partway, run the workflow manually on `main` (**Actions →
 Release → Run workflow**). A missing catalog entry is added from the existing
