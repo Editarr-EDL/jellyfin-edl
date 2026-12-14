@@ -7,7 +7,7 @@ A Jellyfin client asks the plugin for the MovieContentFilter (MCF) file the sign
 - `GET /Plugins/Edl/Mcf/ByItem/{itemId}` serves the item's own file. `?mediaSourceId={id}` selects another of the item's media sources (versions).
 - For `Movie.mkv` and user `<id>`, `mcf/<id>/Movie.user-<id>.mcf` wins. `mcf/Movie.mcf` is read only when that personal path is absent. The adjacent `Movie.mcf` is never read.
 - A valid file returns 200 `text/vtt; charset=utf-8` with the file's exact bytes and an `ETag` that differs per user or API key, item, version, and format. An EDL `ETag` never matches an MCF response.
-- Validity is MCF 1.0.0 or 1.1.0 by Editarr's strict parser rules, listed in the README's Supported MCF Versions section. An invalid file returns 422 with one diagnostic carrying Editarr's message and line, and an invalid personal file never falls back to the default.
+- Validity is MCF 1.0.0, 1.1.0, or 1.1.1 by Editarr's strict parser rules, listed in the README's Supported MCF Versions section. An invalid file returns 422 with one diagnostic carrying Editarr's message and line, and an invalid personal file never falls back to the default.
 - A link, directory, or named pipe at the file path returns 422, and a file that exists but cannot be read returns 500, as for EDL.
 - Authorization, the API key's default-only reads, 401, 403, 404, and `Cache-Control: private, no-cache` match EDL by item.
 

@@ -6,10 +6,11 @@ using Jellyfin.Plugin.Edl.Models;
 namespace Jellyfin.Plugin.Edl.Services;
 
 /// <summary>
-/// Validates a MovieContentFilter 1.0.0 or 1.1.0 document by the rules of Editarr's strict parser,
+/// Validates a MovieContentFilter 1.0.0, 1.1.0, or 1.1.1 document by the rules of Editarr's strict parser,
 /// <c>scanner/formats/mcf_parser.py</c> without a media duration, and reports the first problem with that
 /// parser's message and 1-based line number (0 when the problem has no line). The README lists where the
-/// plugin differs: it skips urlsplit's NFKC and bracketed-host checks.
+/// plugin differs: it skips urlsplit's NFKC and bracketed-host checks. Version 1.1.1 is Editarr's extension:
+/// 1.1.0 rules plus the nine <see cref="McfCategories.Version111"/> tokens, which earlier headers reject.
 /// </summary>
 internal static partial class McfValidator
 {
@@ -39,7 +40,7 @@ internal static partial class McfValidator
             }
 
             string version = header.Groups[1].Value;
-            if (version is not ("1.0.0" or "1.1.0"))
+            if (version is not ("1.0.0" or "1.1.0" or "1.1.1"))
             {
                 throw new Invalid(1, "MCF version is not supported");
             }
@@ -49,8 +50,8 @@ internal static partial class McfValidator
                 throw new Invalid(2, "MCF header must be followed by a blank line");
             }
 
-            int cursor = version == "1.1.0" && StartsMetadata(lines, 2) ? Metadata(lines, 2) : 2;
-            Cues(lines, MaterialBounds(lines, cursor));
+            int cursor = version != "1.0.0" && StartsMetadata(lines, 2) ? Metadata(lines, 2) : 2;
+            Cues(lines, MaterialBounds(lines, cursor), allowVersion111: version == "1.1.1");
             return ExportValidationResult.Valid;
         }
         catch (Invalid invalid)
@@ -104,7 +105,7 @@ internal static partial class McfValidator
         return lines;
     }
 
-    // A 1.1.0 NOTE block is metadata when its first line is blank or a field, or when another NOTE follows it.
+    // A 1.1.0 or 1.1.1 NOTE block is metadata when its first line is blank or a field, or when another NOTE follows it.
     private static bool StartsMetadata(string[] lines, int cursor)
     {
         if (cursor + 1 >= lines.Length || lines[cursor] != "NOTE")
@@ -208,7 +209,7 @@ internal static partial class McfValidator
         return cursor + 4;
     }
 
-    private static void Cues(string[] lines, int cursor)
+    private static void Cues(string[] lines, int cursor, bool allowVersion111)
     {
         int entries = 0;
         while (cursor < lines.Length)
@@ -233,7 +234,7 @@ internal static partial class McfValidator
                     throw new Invalid(cursor + 1, "MCF payload-entry limit exceeded");
                 }
 
-                Payload(lines[cursor], cursor + 1);
+                Payload(lines[cursor], cursor + 1, allowVersion111);
             }
 
             if (payloads == 0)
@@ -245,7 +246,7 @@ internal static partial class McfValidator
         }
     }
 
-    private static void Payload(string line, int lineNumber)
+    private static void Payload(string line, int lineNumber, bool allowVersion111)
     {
         int marker = line.IndexOf(" # ", StringComparison.Ordinal);
         if (marker >= 0 && (marker + 3 == line.Length || line.IndexOf("-->", marker + 3, StringComparison.Ordinal) >= 0))
@@ -257,6 +258,11 @@ internal static partial class McfValidator
         if (parts.Length is not (2 or 3) || parts.Any(part => part.Length == 0))
         {
             throw new Invalid(lineNumber, "MCF cue payload is invalid");
+        }
+
+        if (!allowVersion111 && McfCategories.Version111.Contains(parts[0]))
+        {
+            throw new Invalid(lineNumber, $"MCF category {parts[0]} requires version 1.1.1");
         }
 
         if (!McfCategories.Tokens.Contains(parts[0]) || parts[1] is not ("low" or "medium" or "high")

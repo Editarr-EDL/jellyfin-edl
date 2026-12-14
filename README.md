@@ -73,6 +73,10 @@ plugin with Editarr, follow the upgrade order in [Compatibility](#compatibility)
   `a617b836` changes only formatting in Editarr test, script, and verifier
   files. The commits after the pair in both repositories change only
   documentation and task records.
+- MCF 1.1.1 needs plugin 1.0.1 or later. Editarr writes a 1.1.1 header when an
+  exported cue uses one of the nine 1.1.1 categories, and otherwise writes 1.1.0.
+  Plugin 1.0.0 rejects 1.1.1 files with `422` and `MCF version is not supported`,
+  so upgrade the plugin before or with an Editarr release that exports 1.1.1.
 - An Editarr release from before multi-user support writes only the adjacent
   `Movie.edl`, which this plugin never reads. Earlier plugin builds read only that
   adjacent file. To keep EDL playback without a gap, stop Editarr, copy the
@@ -152,16 +156,17 @@ Validation rules:
 
 ## Supported MCF Versions
 
-The MCF route accepts MovieContentFilter 1.0.0 and 1.1.0 documents by the rules of
-Editarr's strict MCF parser (`scanner/formats/mcf_parser.py`, run without a media
+The MCF route accepts MovieContentFilter 1.0.0, 1.1.0, and 1.1.1 documents by the
+rules of Editarr's strict MCF parser (`scanner/formats/mcf_parser.py`, run without a media
 duration). It never rewrites a file. A valid file is served byte for byte, and the
 first problem in an invalid file is reported with Editarr's message and line
 number (0 when the problem has no line).
 
 - At most 1 MiB, UTF-8 without a byte order mark, every line ending in LF or CRLF,
   and at most 4096 code points per line.
-- The header `WEBVTT MovieContentFilter 1.0.0` or `1.1.0`, then a blank line.
-- In 1.1.0 only, an optional `NOTE` metadata block of `TITLE`, `YEAR`, `TYPE`,
+- The header `WEBVTT MovieContentFilter 1.0.0`, `1.1.0`, or `1.1.1`, then a blank
+  line. Any other version is rejected.
+- In 1.1.0 and 1.1.1 only, an optional `NOTE` metadata block of `TITLE`, `YEAR`, `TYPE`,
   `SEASON`, `EPISODE`, `SOURCE`, `IMDB`, `RELEASE`, and `COMMENT` lines in that
   order, each at most once, with a value that has no leading or trailing
   whitespace. `YEAR` is a non-negative and `SEASON` and `EPISODE` positive 64-bit
@@ -176,6 +181,11 @@ number (0 when the problem has no line).
   optional ` # comment` that is not empty and has no `-->`. The category is one of
   the 97 tokens of Editarr's MCF registry, the severity `low`, `medium`, or `high`,
   and the channel `both`, `video`, or `audio`. At most 10,000 payloads.
+- MCF 1.1.1 is Editarr's extension of 1.1.0 (Editarr `docs/mcf-1.1.1.md`). It
+  follows the 1.1.0 rules and also accepts nine categories: `gore`, `abuse`,
+  `innuendo`, `immodesty`, `sexualRape`, `sizeism`, `ableism`, `ageism`, and
+  `other`. A 1.0.0 or 1.1.0 file that names one of them is invalid with
+  `MCF category <token> requires version 1.1.1` on that payload's line.
 
 Every number is ASCII digits, as in Editarr's parser. The plugin is looser than
 that parser only in `SOURCE` and `IMDB` URLs, where it skips two `urlsplit`

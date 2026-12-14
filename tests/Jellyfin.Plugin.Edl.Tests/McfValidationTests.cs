@@ -20,6 +20,7 @@ public sealed class McfValidationTests : IDisposable
 {
     private const string V10 = "WEBVTT MovieContentFilter 1.0.0\n\n";
     private const string V11 = "WEBVTT MovieContentFilter 1.1.0\n\n";
+    private const string V111 = "WEBVTT MovieContentFilter 1.1.1\n\n";
     private const string Bounds = "NOTE\nSTART 00:00:00.000\nEND 00:10:00.000\n\n";
     private const string Cue = "00:00:05.000 --> 00:00:08.000\nviolence=high=both\n";
 
@@ -31,10 +32,30 @@ public sealed class McfValidationTests : IDisposable
         + "RELEASE North America\nCOMMENT Quite an intense episode!\n\nNOTE\nSTART 00:00:04.020\nEND 01:24:00.100\n\n"
         + "00:00:06.075 --> 00:00:10.500\nviolence=high\n\n00:06:14.000 --> 00:06:17.581\ngambling=medium # Some comment\ndrugs=high=video\n\n";
 
+    // Editarr scanner/formats/mcf_export.py export_mcf_content output for a review using every 1.1.1 category,
+    // pinned by SHA-256 below.
+    private const string EditarrExport111 = "WEBVTT MovieContentFilter 1.1.1\n\nNOTE\nTITLE Example Film\nYEAR 2024\nTYPE movie\n\n"
+        + "NOTE\nSTART 00:00:00.000\nEND 01:30:00.000\n\n"
+        + "00:10:05.000 --> 00:10:08.500\ninnuendo=medium=audio\nswearing=low=audio\n\n"
+        + "00:20:00.000 --> 00:20:10.000\nimmodesty=low=video\n\n"
+        + "00:32:15.250 --> 00:32:19.000\ngore=high=video # Close-up injury\nabuse=medium=both\n\n"
+        + "00:40:00.000 --> 00:40:30.500\nsexualRape=high=both\nrape=high=both\n\n"
+        + "00:50:00.000 --> 00:50:04.000\nsizeism=medium=audio\n\n"
+        + "00:50:10.000 --> 00:50:12.000\nableism=low=audio\n\n"
+        + "00:50:20.000 --> 00:50:22.000\nageism=low=both\n\n"
+        + "01:06:40.000 --> 01:08:20.000\nother=low=both # Credits montage\n\n";
+
+    private static readonly string[] Version111Categories =
+        ["gore", "abuse", "innuendo", "immodesty", "sexualRape", "sizeism", "ableism", "ageism", "other"];
+
     private static readonly Dictionary<string, (byte[] Content, int Line, string? Message)> Vectors = new()
     {
         ["editarr valid 1.0.0"] = Valid(EditarrValid10),
         ["editarr valid 1.1.0"] = Valid(EditarrValid11),
+        ["editarr export 1.1.1"] = Valid(EditarrExport111),
+        ["1.1.1 metadata and every 1.1.1 category"] = Valid(V111 + "NOTE\nTITLE x\n\n" + Bounds + "00:00:05.000 --> 00:00:08.000\nrape=high\n"
+            + string.Concat(Version111Categories.Select(token => token + "=medium=both\n"))),
+        ["1.1.1 without 1.1.1 categories"] = Valid(V111 + Bounds + Cue),
         ["no cues"] = Valid(V11 + Bounds),
         ["last cue without a closing blank line"] = Valid(V11 + Bounds + Cue),
         ["CRLF line endings"] = Valid((V11 + Bounds + Cue + "\n").Replace("\n", "\r\n", StringComparison.Ordinal)),
@@ -63,6 +84,13 @@ public sealed class McfValidationTests : IDisposable
         ["header missing patch version"] = Invalid("WEBVTT MovieContentFilter 1.1\n\n" + Bounds, 1, "MCF header is invalid"),
         ["header with trailing space"] = Invalid("WEBVTT MovieContentFilter 1.1.0 \n\n" + Bounds, 1, "MCF header is invalid"),
         ["unsupported version 1.2.0"] = Invalid("WEBVTT MovieContentFilter 1.2.0\n\n" + Bounds, 1, "MCF version is not supported"),
+        ["unsupported version 1.1.2"] = Invalid("WEBVTT MovieContentFilter 1.1.2\n\n" + Bounds + "00:00:05.000 --> 00:00:08.000\ngore=high\n", 1, "MCF version is not supported"),
+        ["1.1.1 category under 1.1.0"] = Invalid(V11 + Bounds + "00:00:05.000 --> 00:00:08.000\nviolence=high\ngore=high\n", 9, "MCF category gore requires version 1.1.1"),
+        ["1.1.1 category under 1.0.0"] = Invalid(V10 + Bounds + "00:00:05.000 --> 00:00:08.000\nsexualRape=high=video\n", 8, "MCF category sexualRape requires version 1.1.1"),
+        ["1.1.1 category with an unknown severity under 1.1.0"] = Invalid(V11 + Bounds + "00:00:05.000 --> 00:00:08.000\nother=extreme\n", 8, "MCF category other requires version 1.1.1"),
+        ["1.1.1 category with an unknown severity under 1.1.1"] = Invalid(V111 + Bounds + "00:00:05.000 --> 00:00:08.000\nother=extreme\n", 8, "MCF cue payload token is invalid"),
+        ["1.1.1 category in the wrong case"] = Invalid(V111 + Bounds + "00:00:05.000 --> 00:00:08.000\nGore=high\n", 8, "MCF cue payload token is invalid"),
+        ["1.1.1 metadata out of order"] = Invalid(V111 + "NOTE\nYEAR 2013\nTITLE x\n\n" + Bounds, 5, "MCF metadata fields are out of order"),
         ["no blank line after the header"] = Invalid("WEBVTT MovieContentFilter 1.1.0\n" + Bounds, 2, "MCF header must be followed by a blank line"),
         ["metadata in a 1.0.0 document"] = Invalid(V10 + "NOTE\nTITLE x\n\n" + Bounds, 4, "MCF material bounds section is invalid"),
         ["NOTE block followed by another NOTE is metadata"] = Invalid(V11 + "NOTE\nfoo\n\n" + Bounds, 4, "MCF metadata field is invalid"),
@@ -131,6 +159,7 @@ public sealed class McfValidationTests : IDisposable
     {
         Assert.Equal("8e888bb8d301c13876dba9a341fd0d5748686d1fce4c8b609ccf5e0340a5e672", Sha256(EditarrValid10));
         Assert.Equal("f5dbffa04d8d38eaf159dd7b81abe25c392372ca95441d3a368a125f220f8a5d", Sha256(EditarrValid11));
+        Assert.Equal("c944414f071baba5a2af6f0872f5053aa35407af4a1ab4182a23300ee7fbad83", Sha256(EditarrExport111));
     }
 
     [Theory]
@@ -163,14 +192,50 @@ public sealed class McfValidationTests : IDisposable
     }
 
     [Fact]
-    public void Every_registry_category_is_accepted_and_the_set_is_editarr_registry_v1()
+    public void Every_registry_category_is_accepted_and_the_legacy_set_is_editarr_registry_v1()
     {
-        string tokens = string.Concat(McfCategories.Tokens.Order(StringComparer.Ordinal).Select(token => token + "\n"));
-        string payloads = string.Concat(McfCategories.Tokens.Select(token => token + "=medium\n"));
+        string tokens = string.Concat(McfCategories.Legacy.Order(StringComparer.Ordinal).Select(token => token + "\n"));
+        string legacy = string.Concat(McfCategories.Legacy.Select(token => token + "=medium\n"));
+        string all = string.Concat(McfCategories.Tokens.Select(token => token + "=medium\n"));
 
-        Assert.Equal(97, McfCategories.Tokens.Count);
+        Assert.Equal(97, McfCategories.Legacy.Count);
         Assert.Equal("02dae6e6303518e5e7299312648cca6f1dd80b78b95d1c3e998e737c0989b4e5", Sha256(tokens));
-        Assert.True(new McfExportFormat().Validate(Encoding.UTF8.GetBytes(V11 + Bounds + "00:00:05.000 --> 00:00:08.000\n" + payloads)).IsValid);
+        Assert.Equal(106, McfCategories.Tokens.Count);
+        Assert.True(new McfExportFormat().Validate(Encoding.UTF8.GetBytes(V11 + Bounds + "00:00:05.000 --> 00:00:08.000\n" + legacy)).IsValid);
+        Assert.True(new McfExportFormat().Validate(Encoding.UTF8.GetBytes(V111 + Bounds + "00:00:05.000 --> 00:00:08.000\n" + all)).IsValid);
+    }
+
+    [Theory]
+    [MemberData(nameof(Version111CategoryCases))]
+    public void Each_1_1_1_category_needs_a_1_1_1_header(string version, string token)
+    {
+        byte[] content = Encoding.UTF8.GetBytes(
+            $"WEBVTT MovieContentFilter {version}\n\n" + Bounds + "00:00:05.000 --> 00:00:08.000\nviolence=high\n" + token + "=low=both\n");
+
+        ExportValidationResult result = new McfExportFormat().Validate(content);
+
+        if (version == "1.1.1")
+        {
+            Assert.True(result.IsValid);
+        }
+        else
+        {
+            Assert.Equal(new ExportValidationDiagnostic(9, $"MCF category {token} requires version 1.1.1"), Assert.Single(result.Diagnostics));
+        }
+    }
+
+    public static TheoryData<string, string> Version111CategoryCases()
+    {
+        TheoryData<string, string> cases = new();
+        foreach (string version in new[] { "1.0.0", "1.1.0", "1.1.1" })
+        {
+            foreach (string token in Version111Categories)
+            {
+                cases.Add(version, token);
+            }
+        }
+
+        return cases;
     }
 
     [Theory]
