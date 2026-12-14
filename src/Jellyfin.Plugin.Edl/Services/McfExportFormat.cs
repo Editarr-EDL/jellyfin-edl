@@ -2,7 +2,7 @@ using Jellyfin.Plugin.Edl.Models;
 
 namespace Jellyfin.Plugin.Edl.Services;
 
-/// <summary>The MovieContentFilter (MCF) export format, versions 1.0.0, 1.1.0, and 1.1.1.</summary>
+/// <summary>The MovieContentFilter (MCF) export format, any version, validated by shape only.</summary>
 public sealed class McfExportFormat : IExportFormat
 {
     /// <inheritdoc />

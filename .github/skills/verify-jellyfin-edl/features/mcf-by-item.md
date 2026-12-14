@@ -7,7 +7,7 @@ A Jellyfin client asks the plugin for the MovieContentFilter (MCF) file the sign
 - `GET /Plugins/Edl/Mcf/ByItem/{itemId}` serves the item's own file. `?mediaSourceId={id}` selects another of the item's media sources (versions).
 - For `Movie.mkv` and user `<id>`, `mcf/<id>/Movie.user-<id>.mcf` wins. `mcf/Movie.mcf` is read only when that personal path is absent. The adjacent `Movie.mcf` is never read.
 - A valid file returns 200 `text/vtt; charset=utf-8` with the file's exact bytes and an `ETag` that differs per user or API key, item, version, and format. An EDL `ETag` never matches an MCF response.
-- Validity is MCF 1.0.0, 1.1.0, or 1.1.1 by Editarr's strict parser rules, listed in the README's Supported MCF Versions section. An invalid file returns 422 with one diagnostic carrying Editarr's message and line, and an invalid personal file never falls back to the default.
+- Validity is shape only, for any MCF version and category, by the rules in the README's Supported MCF Versions section. Every file Editarr's strict parser accepts is valid. An invalid file returns 422 with one diagnostic carrying the problem and its line, and an invalid personal file never falls back to the default.
 - A link, directory, or named pipe at the file path returns 422, and a file that exists but cannot be read returns 500, as for EDL.
 - Authorization, the API key's default-only reads, 401, 403, 404, and `Cache-Control: private, no-cache` match EDL by item.
 
@@ -23,7 +23,6 @@ The unit tier covers the route in `tests/Jellyfin.Plugin.Edl.Tests/McfController
 
 ## Gotchas
 
-- The validator follows Editarr's `scanner/formats/mcf_parser.py` without a media duration, so it does not compare cue times with the runtime. It accepts only ASCII digits, like Editarr since its commit b57d70e, and it skips `urlsplit`'s NFKC and bracketed-host checks on `SOURCE` and `IMDB` URLs. MU-12 measured those URL checks as the only differences, each one a URL the plugin accepts, on a 17,863-document corpus; the corpus and comparison scripts are evidence, not part of the repository.
-- The category list in `Services/McfCategories.cs` is copied from Editarr's `category-registry-v1.json`. `McfValidationTests` pins its SHA-256. A registry change in Editarr needs a matching plugin change.
+- The validator accepts a superset of Editarr's `scanner/formats/mcf_parser.py` without a media duration. It checks structure, ASCII-digit timestamps, and identifier-shaped payload tokens, but not the version number, category, severity, channel, or metadata keys and values, so a new Editarr MCF version or category needs no plugin change. It does not compare cue times with the runtime.
 - `text/vtt` is the WebVTT media type. Browsers may treat the response as a caption track.
 - Verified on Docker Desktop for macOS on arm64 only.
