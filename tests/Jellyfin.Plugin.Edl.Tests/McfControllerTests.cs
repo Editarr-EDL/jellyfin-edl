@@ -97,7 +97,7 @@ public sealed class McfControllerTests : IDisposable
         PluginResponse user = await GetMcf(_userA, item);
 
         Assert.Equal(422, user.Status);
-        Assert.Contains("MCF version is not supported", Encoding.UTF8.GetString(user.Body), StringComparison.Ordinal);
+        Assert.Contains("MCF material bounds are incomplete", Encoding.UTF8.GetString(user.Body), StringComparison.Ordinal);
         AssertServed(DefaultMcf, await GetMcf(null, item, apiKey: true));
     }
 

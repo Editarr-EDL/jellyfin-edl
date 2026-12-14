@@ -11,15 +11,16 @@ namespace Jellyfin.Plugin.Edl.Tests;
 
 /// <summary>
 /// MCF validity as a signed-in user sees it: each vector is the user's personal MCF beside a valid default.
-/// A valid vector comes back byte for byte as <c>text/vtt</c>; an invalid one is 422 with Editarr's parser
-/// message and line, and the default is never served instead. Expected results follow Editarr's
-/// <c>scanner/formats/mcf_parser.py</c> except where a vector says the plugin differs.
+/// A valid vector comes back byte for byte as <c>text/vtt</c>; an invalid one is 422 with the first problem's
+/// message and line, and the default is never served instead. Validation checks shape only: every document
+/// Editarr's <c>scanner/formats/mcf_parser.py</c> accepts is valid, and so are other versions and tokens.
 /// </summary>
 [UnsupportedOSPlatform("windows")]
 public sealed class McfValidationTests : IDisposable
 {
     private const string V10 = "WEBVTT MovieContentFilter 1.0.0\n\n";
     private const string V11 = "WEBVTT MovieContentFilter 1.1.0\n\n";
+    private const string V111 = "WEBVTT MovieContentFilter 1.1.1\n\n";
     private const string Bounds = "NOTE\nSTART 00:00:00.000\nEND 00:10:00.000\n\n";
     private const string Cue = "00:00:05.000 --> 00:00:08.000\nviolence=high=both\n";
 
@@ -31,24 +32,49 @@ public sealed class McfValidationTests : IDisposable
         + "RELEASE North America\nCOMMENT Quite an intense episode!\n\nNOTE\nSTART 00:00:04.020\nEND 01:24:00.100\n\n"
         + "00:00:06.075 --> 00:00:10.500\nviolence=high\n\n00:06:14.000 --> 00:06:17.581\ngambling=medium # Some comment\ndrugs=high=video\n\n";
 
+    // Editarr scanner/formats/mcf_export.py export_mcf_content output for a review using every 1.1.1 category,
+    // pinned by SHA-256 below.
+    private const string EditarrExport111 = "WEBVTT MovieContentFilter 1.1.1\n\nNOTE\nTITLE Example Film\nYEAR 2024\nTYPE movie\n\n"
+        + "NOTE\nSTART 00:00:00.000\nEND 01:30:00.000\n\n"
+        + "00:10:05.000 --> 00:10:08.500\ninnuendo=medium=audio\nswearing=low=audio\n\n"
+        + "00:20:00.000 --> 00:20:10.000\nimmodesty=low=video\n\n"
+        + "00:32:15.250 --> 00:32:19.000\ngore=high=video # Close-up injury\nabuse=medium=both\n\n"
+        + "00:40:00.000 --> 00:40:30.500\nsexualRape=high=both\nrape=high=both\n\n"
+        + "00:50:00.000 --> 00:50:04.000\nsizeism=medium=audio\n\n"
+        + "00:50:10.000 --> 00:50:12.000\nableism=low=audio\n\n"
+        + "00:50:20.000 --> 00:50:22.000\nageism=low=both\n\n"
+        + "01:06:40.000 --> 01:08:20.000\nother=low=both # Credits montage\n\n";
+
+    private static readonly string[] Version111Categories =
+        ["gore", "abuse", "innuendo", "immodesty", "sexualRape", "sizeism", "ableism", "ageism", "other"];
+
+    private const string Payload = "00:00:05.000 --> 00:00:08.000\n";
+
     private static readonly Dictionary<string, (byte[] Content, int Line, string? Message)> Vectors = new()
     {
         ["editarr valid 1.0.0"] = Valid(EditarrValid10),
         ["editarr valid 1.1.0"] = Valid(EditarrValid11),
+        ["editarr export 1.1.1"] = Valid(EditarrExport111),
+        ["1.1.1 metadata and every 1.1.1 category"] = Valid(V111 + "NOTE\nTITLE x\n\n" + Bounds + "00:00:05.000 --> 00:00:08.000\nrape=high\n"
+            + string.Concat(Version111Categories.Select(token => token + "=medium=both\n"))),
+        ["1.1.1 without 1.1.1 categories"] = Valid(V111 + Bounds + Cue),
         ["no cues"] = Valid(V11 + Bounds),
         ["last cue without a closing blank line"] = Valid(V11 + Bounds + Cue),
         ["CRLF line endings"] = Valid((V11 + Bounds + Cue + "\n").Replace("\n", "\r\n", StringComparison.Ordinal)),
         ["1.0.0 two-part payload means both channels"] = Valid(V10 + Bounds + "00:00:05.000 --> 00:00:08.000\nviolence=high\n"),
+        ["1.1.1 category under 1.0.0"] = Valid(V10 + Bounds + Payload + "sexualRape=high=video\n"),
+        ["1.1.1 category under 1.1.0"] = Valid(V11 + Bounds + Payload + "violence=high\ngore=high\n"),
+        ["unknown category, severity, and channel"] = Valid(V11 + Bounds + Payload + "futureCategory=extreme=haptic\n"),
+        ["category in another case"] = Valid(V11 + Bounds + Payload + "Violence=high\n"),
+        ["four payload parts"] = Valid(V11 + Bounds + Payload + "violence=high=both=x # note\n"),
+        ["metadata in a 1.0.0 document"] = Valid(V10 + "NOTE\nTITLE x\n\n" + Bounds + Cue),
+        ["several metadata blocks"] = Valid(V11 + "NOTE\nTITLE x\n\nNOTE\nRATING_2 PG-13\n\n" + Bounds + Cue),
+        ["unknown, repeated, and unordered metadata keys"] = Valid(V11 + "NOTE\nGENRE drama\nYEAR 2013\nTITLE x\nTITLE y\n\n" + Bounds + Cue),
+        ["metadata values are not typed"] = Valid(V11 + "NOTE\nYEAR 02013\nTYPE film\nSEASON 0\nSOURCE ftp://example.com/\nIMDB https://notimdb.com/\n\n" + Bounds),
         ["empty 1.1.0 metadata block"] = Valid(V11 + "NOTE\n\n" + Bounds + Cue),
         ["some metadata fields in order"] = Valid(V11 + "NOTE\nTITLE Café\nCOMMENT x\n\n" + Bounds + Cue),
         ["comment containing the marker"] = Valid(V11 + Bounds + "00:00:05.000 --> 00:00:08.000\ndrugs=low=audio # a # b\n"),
         ["three-digit hours"] = Valid(V11 + "NOTE\nSTART 00:00:00.000\nEND 100:00:00.000\n\n"),
-        ["year at the 64-bit limit"] = Valid(V11 + "NOTE\nYEAR 9223372036854775807\n\n" + Bounds),
-        ["year zero"] = Valid(V11 + "NOTE\nYEAR 0\n\n" + Bounds),
-        ["URL scheme and IMDb host in any case, with user and port"] =
-            Valid(V11 + "NOTE\nSOURCE HTTPS://example.com\nIMDB http://user@M.IMDB.COM:80/x\n\n" + Bounds),
-        ["IMDb host imdb.com"] = Valid(V11 + "NOTE\nIMDB https://imdb.com\n\n" + Bounds),
-        ["control characters urlsplit removes"] = Valid(V11 + "NOTE\nIMDB \u0001https://imdb.\tcom/\n\n" + Bounds),
         ["line of 4096 code points"] = Valid(V11 + Bounds + "00:00:05.000 --> 00:00:08.000\nviolence=high # " + new string('x', 4080) + "\n"),
         ["line of 4096 code points with astral characters"] =
             Valid(V11 + Bounds + "00:00:05.000 --> 00:00:08.000\nviolence=high # " + string.Concat(Enumerable.Repeat("😀", 4080)) + "\n"),
@@ -61,33 +87,24 @@ public sealed class McfValidationTests : IDisposable
         ["lone carriage return"] = Invalid(V11 + Bounds + "00:00:05.000 --> 00:00:08.000\rviolence=high\n", 0, "MCF content contains an invalid line terminator"),
         ["no final line terminator"] = Invalid(V11 + Bounds + Cue.TrimEnd('\n'), 0, "MCF content must end with a line terminator"),
         ["header missing patch version"] = Invalid("WEBVTT MovieContentFilter 1.1\n\n" + Bounds, 1, "MCF header is invalid"),
+        ["header with a non-numeric version"] = Invalid("WEBVTT MovieContentFilter 1.x.0\n\n" + Bounds, 1, "MCF header is invalid"),
+        ["header with four version parts"] = Invalid("WEBVTT MovieContentFilter 1.1.1.1\n\n" + Bounds, 1, "MCF header is invalid"),
+        ["header with a v prefix"] = Invalid("WEBVTT MovieContentFilter v1.1.1\n\n" + Bounds, 1, "MCF header is invalid"),
+        ["header of another format"] = Invalid("WEBVTT\n\n" + Bounds, 1, "MCF header is invalid"),
         ["header with trailing space"] = Invalid("WEBVTT MovieContentFilter 1.1.0 \n\n" + Bounds, 1, "MCF header is invalid"),
-        ["unsupported version 1.2.0"] = Invalid("WEBVTT MovieContentFilter 1.2.0\n\n" + Bounds, 1, "MCF version is not supported"),
         ["no blank line after the header"] = Invalid("WEBVTT MovieContentFilter 1.1.0\n" + Bounds, 2, "MCF header must be followed by a blank line"),
-        ["metadata in a 1.0.0 document"] = Invalid(V10 + "NOTE\nTITLE x\n\n" + Bounds, 4, "MCF material bounds section is invalid"),
         ["NOTE block followed by another NOTE is metadata"] = Invalid(V11 + "NOTE\nfoo\n\n" + Bounds, 4, "MCF metadata field is invalid"),
-        ["metadata out of order"] = Invalid(V11 + "NOTE\nYEAR 2013\nTITLE x\n\n" + Bounds, 5, "MCF metadata fields are out of order"),
-        ["metadata field repeated"] = Invalid(V11 + "NOTE\nTITLE x\nTITLE y\n\n" + Bounds, 5, "MCF metadata fields are out of order"),
-        ["unknown metadata field"] = Invalid(V11 + "NOTE\nTITLE x\nGENRE drama\n\n" + Bounds, 5, "MCF metadata field is invalid"),
         ["empty metadata value"] = Invalid(V11 + "NOTE\nTITLE x\nCOMMENT \n\n" + Bounds, 5, "MCF metadata field is invalid"),
+        ["metadata key with a hyphen"] = Invalid(V11 + "NOTE\nTITLE x\nRE-RELEASE y\n\n" + Bounds, 5, "MCF metadata field is invalid"),
+        ["metadata line without a value"] = Invalid(V11 + "NOTE\nTITLE x\nCOMMENT\n\n" + Bounds, 5, "MCF metadata field is invalid"),
         ["lowercase metadata field"] = Invalid(V11 + "NOTE\nTITLE x\nyear 2013\n\n" + Bounds, 5, "MCF metadata field is invalid"),
         ["metadata value with a trailing space"] = Invalid(V11 + "NOTE\nTITLE x \n\n" + Bounds, 4, "MCF metadata value is invalid"),
         ["metadata value ending in U+001F, Python whitespace"] = Invalid(V11 + "NOTE\nTITLE x\u001f\n\n" + Bounds, 4, "MCF metadata value is invalid"),
         ["metadata value starting with U+3000"] = Invalid(V11 + "NOTE\nTITLE \u3000x\n\n" + Bounds, 4, "MCF metadata value is invalid"),
-        ["negative year"] = Invalid(V11 + "NOTE\nYEAR -1\n\n" + Bounds, 4, "MCF year must be a non-negative integer"),
-        ["year with a leading zero"] = Invalid(V11 + "NOTE\nYEAR 02013\n\n" + Bounds, 4, "MCF year must be a non-negative integer"),
-        ["year past the 64-bit limit"] = Invalid(V11 + "NOTE\nYEAR 9223372036854775808\n\n" + Bounds, 4, "MCF year is too large"),
-        ["season zero"] = Invalid(V11 + "NOTE\nSEASON 0\n\n" + Bounds, 4, "MCF season and episode must be positive integers"),
-        ["episode past the 64-bit limit"] = Invalid(V11 + "NOTE\nEPISODE 9223372036854775808\n\n" + Bounds, 4, "MCF season or episode is too large"),
-        ["unknown work type"] = Invalid(V11 + "NOTE\nTYPE film\n\n" + Bounds, 4, "MCF work type is invalid"),
-        ["source URL with an ftp scheme"] = Invalid(V11 + "NOTE\nSOURCE ftp://example.com/\n\n" + Bounds, 4, "MCF metadata URL is invalid"),
-        ["source URL without an authority"] = Invalid(V11 + "NOTE\nSOURCE https:///works/1\n\n" + Bounds, 4, "MCF metadata URL is invalid"),
-        ["source URL with an unclosed bracket"] = Invalid(V11 + "NOTE\nSOURCE https://[::1/\n\n" + Bounds, 4, "MCF metadata URL is invalid"),
-        ["IMDb URL on another host"] = Invalid(V11 + "NOTE\nIMDB https://notimdb.com/title/tt1/\n\n" + Bounds, 4, "MCF IMDb URL host is invalid"),
-        ["IMDb URL on a host ending in imdb.com.evil"] = Invalid(V11 + "NOTE\nIMDB https://imdb.com.evil/\n\n" + Bounds, 4, "MCF IMDb URL host is invalid"),
-        ["IMDb host with a dotted capital I"] = Invalid(V11 + "NOTE\nIMDB https://\u0130MDB.com/\n\n" + Bounds, 4, "MCF IMDb URL host is invalid"),
         ["metadata without a closing blank line"] = Invalid(V11 + "NOTE\nTITLE x\n", 4, "MCF metadata must end with a blank line"),
         ["material bounds incomplete"] = Invalid(V11 + "NOTE\nSTART 00:00:00.000\nEND 00:10:00.000\n", 3, "MCF material bounds are incomplete"),
+        ["misspelled material bounds"] = Invalid(V111 + "NOTE\nSTRT 00:00:00.000\nEND 00:10:00.000\n\n" + Cue, 4, "MCF material bounds section is invalid"),
+        ["metadata without material bounds"] = Invalid(V111 + "NOTE\nTITLE x\n\n" + Cue, 4, "MCF material bounds section is invalid"),
         ["material bounds missing"] = Invalid(V11 + Cue + "\n" + Cue, 3, "MCF material bounds section is invalid"),
         ["material end before start"] = Invalid(V11 + "NOTE\nSTART 00:10:00.000\nEND 00:00:00.000\n\n", 5, "MCF material bounds are invalid"),
         ["one-digit hours"] = Invalid(V11 + "NOTE\nSTART 0:00:00.000\nEND 00:10:00.000\n\n", 4, "MCF timestamp is invalid"),
@@ -97,17 +114,18 @@ public sealed class McfValidationTests : IDisposable
         ["fullwidth millisecond digits"] = Invalid(V11 + "NOTE\nSTART 00:00:00.０００\nEND 00:10:00.000\n\n", 4, "MCF timestamp is invalid"),
         ["mathematical bold cue hour digits"] = Invalid(V11 + Bounds + "𝟎𝟎:00:05.000 --> 00:00:08.000\nviolence=high\n", 7, "MCF cue timing is invalid"),
         ["Arabic-Indic cue hour digits"] = Invalid(V11 + Bounds + "٠٠:00:05.000 --> 00:00:08.000\nviolence=high\n", 7, "MCF cue timing is invalid"),
-        ["Arabic-Indic year digit"] = Invalid(V11 + "NOTE\nYEAR 1٢\n\n" + Bounds, 4, "MCF year must be a non-negative integer"),
-        ["Devanagari season digit"] = Invalid(V11 + "NOTE\nSEASON 1०\n\n" + Bounds, 4, "MCF season and episode must be positive integers"),
         ["Arabic-Indic header version"] = Invalid("WEBVTT MovieContentFilter ١.١.٠\n\n" + Bounds, 1, "MCF header is invalid"),
         ["cue timing without spaces"] = Invalid(V11 + Bounds + "00:00:05.000-->00:00:08.000\nviolence=high\n", 7, "MCF cue timing is invalid"),
         ["two blank lines between cues"] = Invalid(V11 + Bounds + Cue + "\n\n" + Cue, 10, "MCF cue timing is invalid"),
         ["cue with equal start and end"] = Invalid(V11 + Bounds + "00:00:05.000 --> 00:00:05.000\nviolence=high\n", 7, "MCF cue range is invalid"),
         ["cue without payload"] = Invalid(V11 + Bounds + "00:00:05.000 --> 00:00:08.000\n\n" + Cue, 7, "MCF cue must contain at least one payload entry"),
-        ["category in the wrong case"] = Invalid(V11 + Bounds + "00:00:05.000 --> 00:00:08.000\nViolence=high\n", 8, "MCF cue payload token is invalid"),
-        ["unknown severity"] = Invalid(V11 + Bounds + "00:00:05.000 --> 00:00:08.000\nviolence=extreme\n", 8, "MCF cue payload token is invalid"),
-        ["unknown channel"] = Invalid(V11 + Bounds + "00:00:05.000 --> 00:00:08.000\nviolence=high=sides\n", 8, "MCF cue payload token is invalid"),
-        ["four payload parts"] = Invalid(V11 + Bounds + "00:00:05.000 --> 00:00:08.000\nviolence=high=both=x\n", 8, "MCF cue payload is invalid"),
+        ["payload without a value"] = Invalid(V11 + Bounds + Payload + "violence\n", 8, "MCF cue payload is invalid"),
+        ["payload in prose"] = Invalid(V11 + Bounds + Payload + "Some subtitle text\n", 8, "MCF cue payload is invalid"),
+        ["category starting with a digit"] = Invalid(V11 + Bounds + Payload + "violence=high\n2violence=high\n", 9, "MCF cue payload token is invalid"),
+        ["category with a hyphen"] = Invalid(V11 + Bounds + Payload + "name-calling=low\n", 8, "MCF cue payload token is invalid"),
+        ["category with a non-ASCII letter"] = Invalid(V11 + Bounds + Payload + "violencé=low\n", 8, "MCF cue payload token is invalid"),
+        ["severity with a space"] = Invalid(V11 + Bounds + Payload + "violence=very high\n", 8, "MCF cue payload token is invalid"),
+        ["space before the comment marker"] = Invalid(V11 + Bounds + Payload + "violence=high  # x\n", 8, "MCF cue payload token is invalid"),
         ["empty payload part"] = Invalid(V11 + Bounds + "00:00:05.000 --> 00:00:08.000\nviolence=\n", 8, "MCF cue payload is invalid"),
         ["empty comment"] = Invalid(V11 + Bounds + "00:00:05.000 --> 00:00:08.000\nviolence=high # \n", 8, "MCF cue comment is invalid"),
         ["comment with a cue arrow"] = Invalid(V11 + Bounds + "00:00:05.000 --> 00:00:08.000\nviolence=high # a --> b\n", 8, "MCF cue comment is invalid"),
@@ -131,6 +149,7 @@ public sealed class McfValidationTests : IDisposable
     {
         Assert.Equal("8e888bb8d301c13876dba9a341fd0d5748686d1fce4c8b609ccf5e0340a5e672", Sha256(EditarrValid10));
         Assert.Equal("f5dbffa04d8d38eaf159dd7b81abe25c392372ca95441d3a368a125f220f8a5d", Sha256(EditarrValid11));
+        Assert.Equal("c944414f071baba5a2af6f0872f5053aa35407af4a1ab4182a23300ee7fbad83", Sha256(EditarrExport111));
     }
 
     [Theory]
@@ -162,15 +181,21 @@ public sealed class McfValidationTests : IDisposable
         Assert.Equal(new ExportValidationDiagnostic(line, message!), Assert.Single(error.Diagnostics));
     }
 
-    [Fact]
-    public void Every_registry_category_is_accepted_and_the_set_is_editarr_registry_v1()
+    [Theory]
+    [InlineData("0.0.0")]
+    [InlineData("1.0.0")]
+    [InlineData("1.1.0")]
+    [InlineData("1.1.1")]
+    [InlineData("1.2.0")]
+    [InlineData("2.0.0")]
+    [InlineData("10.20.300")]
+    public void Any_version_is_valid_with_any_category(string version)
     {
-        string tokens = string.Concat(McfCategories.Tokens.Order(StringComparer.Ordinal).Select(token => token + "\n"));
-        string payloads = string.Concat(McfCategories.Tokens.Select(token => token + "=medium\n"));
+        string categories = string.Concat(Version111Categories.Append("futureCategory").Select(token => token + "=medium=both\n"));
+        byte[] content = Encoding.UTF8.GetBytes(
+            $"WEBVTT MovieContentFilter {version}\n\nNOTE\nTITLE x\n\n" + Bounds + Payload + "violence=high\n" + categories);
 
-        Assert.Equal(97, McfCategories.Tokens.Count);
-        Assert.Equal("02dae6e6303518e5e7299312648cca6f1dd80b78b95d1c3e998e737c0989b4e5", Sha256(tokens));
-        Assert.True(new McfExportFormat().Validate(Encoding.UTF8.GetBytes(V11 + Bounds + "00:00:05.000 --> 00:00:08.000\n" + payloads)).IsValid);
+        Assert.True(new McfExportFormat().Validate(content).IsValid);
     }
 
     [Theory]

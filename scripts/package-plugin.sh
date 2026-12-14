@@ -21,11 +21,13 @@ fi
 rm -f "$STAGE_DIR"/Jellyfin.Plugin.Edl.dll \
   "$STAGE_DIR"/Jellyfin.Plugin.Edl.deps.json \
   "$STAGE_DIR"/Jellyfin.Plugin.Edl.pdb \
-  "$STAGE_DIR"/Jellyfin.Plugin.Edl.xml
+  "$STAGE_DIR"/Jellyfin.Plugin.Edl.xml \
+  "$STAGE_DIR"/LICENSE
 cp "$BUILD_OUT"/Jellyfin.Plugin.Edl.dll "$STAGE_DIR"/
 cp "$BUILD_OUT"/Jellyfin.Plugin.Edl.deps.json "$STAGE_DIR"/
 cp "$BUILD_OUT"/Jellyfin.Plugin.Edl.pdb "$STAGE_DIR"/
 cp "$BUILD_OUT"/Jellyfin.Plugin.Edl.xml "$STAGE_DIR"/
+cp "$ROOT_DIR"/LICENSE "$STAGE_DIR"/
 
 rm -f "$PKG_FILE"
 (
