@@ -297,18 +297,20 @@ catalog updates.
    Its first paragraph is the one-line catalog changelog, and the whole section
    opens the release notes.
 3. Open a pull request. CI runs the release tooling and .NET tests, packages the
-   ZIP, live-checks the build on a disposable Jellyfin server, and dry-runs the
-   release notes and catalog entry in the job summary. It fails if the version
+   ZIP, live-checks the files extracted from it on a disposable Jellyfin server,
+   and dry-runs the release notes and catalog entry in the job summary. It fails if the version
    has no CHANGELOG section or is not above every released version.
 4. Merge. On `main`, the workflow tags `v<version>`, creates the GitHub release
    with the tested ZIP and `SHA256SUMS.txt`, and commits the
    [`manifest.json`](manifest.json) entry with the uploaded ZIP's MD5 checksum.
 
-If a release exists but its catalog entry is missing, for example after a failed
-push, run the workflow manually on `main` (**Actions → Release → Run workflow**).
-It adds the entry from the existing release asset. Each step skips work that is
-already done, so rerunning is safe. `python3 scripts/release.py --help` lists
-the steps it automates.
+If a step failed partway, run the workflow manually on `main` (**Actions →
+Release → Run workflow**). A missing catalog entry is added from the existing
+release asset. A tag without a release, or a release missing its ZIP or
+`SHA256SUMS.txt`, is completed with the newly tested files, but only when the
+tag points at the commit being built; existing assets are never replaced. Each
+step skips work that is already done, so rerunning is safe.
+`python3 scripts/release.py --help` lists the steps it automates.
 
 ## Notes and Limitations
 

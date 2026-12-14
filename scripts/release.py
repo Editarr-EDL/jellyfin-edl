@@ -3,14 +3,18 @@
 
 Usage:
   release.py version                      print the plugin version and Jellyfin target ABI as JSON
-  release.py plan                         decide whether a release or catalog update is needed
+  release.py plan [--publishing]          decide whether a release, a release repair, or a catalog
+                                          update is needed; --publishing also fails when an
+                                          incomplete release's tag is not the commit being built
   release.py notes VERSION TESTS CHECKS   render the GitHub release notes
   release.py manifest VERSION ZIP PUBLISHED_AT [--dry-run]
                                           add VERSION to manifest.json unless it is already listed
   release.py sums FILE...                 print SHA256SUMS.txt lines for FILE...
   release.py md5 FILE                     print the MD5 of FILE, as the catalog checksum
   release.py test-count TRX               print the passed test count; fail on any failed or skipped test
-  release.py check-count EVIDENCE_DIR     print the passed live HTTP check count from drive.json
+  release.py live-check EVIDENCE_DIR PLUGIN_DIR
+                                          print the passed live HTTP check count; fail unless the run
+                                          deployed exactly the files in PLUGIN_DIR
 
 `version` and `plan` also write their fields to $GITHUB_OUTPUT when it is set.
 Errors exit 1 with a message on stderr.
@@ -35,6 +39,9 @@ PLUGIN_GUID = "8b8e1f77-94f8-4e8f-8eaf-c7a8d8bb8d80"
 PLUGIN_NAME = "EDL Sidecar API"
 ASSET_PREFIX = "Jellyfin.Plugin.Edl"
 DEFAULT_REPO = "Editarr-EDL/jellyfin-edl"
+SUMS_NAME = "SHA256SUMS.txt"
+DLL_NAME = "Jellyfin.Plugin.Edl.dll"
+DEPLOYED_DLL_CHECK = "deployed DLL is this build"
 VERSION_RE = re.compile(r"^\d+\.\d+\.\d+$")
 HEADING_RE = re.compile(r"^##\s+\[?v?(\d+\.\d+\.\d+)\]?(?:\s.*)?$")
 BLOCK_START_RE = re.compile(r"^\s*(?:[-*+]\s|\d+\.\s|#|>|\||```|~~~)")
@@ -42,6 +49,10 @@ BLOCK_START_RE = re.compile(r"^\s*(?:[-*+]\s|\d+\.\s|#|>|\||```|~~~)")
 
 class ReleaseError(Exception):
     """A release precondition failed; the message says what to fix."""
+
+
+def release_assets(version: str) -> list:
+    return [asset_name(version), SUMS_NAME]
 
 
 def version_tuple(version: str) -> tuple:
@@ -122,29 +133,47 @@ def tag_versions(tags: list) -> list:
     return [tag[1:] for tag in tags if re.match(r"^v\d+\.\d+\.\d+$", tag)]
 
 
-def plan(version: str, tags: list, listed: list, sections: dict) -> dict:
+def plan(version: str, tags: list, listed: list, sections: dict, release: dict | None = None,
+         tag_commit: str | None = None, head: str | None = None, publishing: bool = False) -> dict:
     """Decide what publishing must do for VERSION.
 
-    tags are git tag names, listed the manifest's four-part versions, and sections the CHANGELOG
-    sections. A release is needed when tag v<version> is missing; it then requires a CHANGELOG
-    section and a version above every tagged and listed one. A manifest update is needed when the
-    catalog lacks the version, also after an earlier release whose catalog update never landed.
+    tags are git tag names, listed the manifest's four-part versions, sections the CHANGELOG
+    sections, release the GitHub release for v<version> as {"assets": [names], "isDraft": bool}
+    or None, tag_commit the commit the tag points at, and head the commit being built.
+
+    A release is needed when the tag, the release, or one of its two assets is missing. A new tag
+    requires a CHANGELOG section and a version above every tagged and listed one. An existing tag
+    whose release is incomplete is repaired only from its own commit, so with publishing a tag
+    elsewhere fails. A manifest update is needed whenever the catalog lacks the version.
     """
     tag = f"v{version}"
-    released = tag in tags
+    tagged = tag in tags
+    if release is not None and release.get("isDraft"):
+        raise ReleaseError(f"release {tag} is a draft; publish or delete it before the workflow continues")
+    if release is not None and not tagged:
+        raise ReleaseError(f"release {tag} exists but tag {tag} does not; fix the release by hand")
+    missing = [name for name in release_assets(version) if release is None or name not in release.get("assets", [])]
     in_manifest = f"{version}.0" in listed
-    result = {"version": version, "tag": tag, "tagExists": released, "manifestHasVersion": in_manifest,
-              "changelogHasVersion": bool(sections.get(version)),
-              "releaseNeeded": not released, "manifestNeeded": not in_manifest}
-    if not released or not in_manifest:
+    tag_at_head = tagged and tag_commit is not None and tag_commit == head
+    result = {"version": version, "tag": tag, "tagExists": tagged, "tagCommit": tag_commit or "",
+              "tagAtHead": tag_at_head, "releaseExists": release is not None, "missingAssets": missing,
+              "manifestHasVersion": in_manifest, "changelogHasVersion": bool(sections.get(version)),
+              "releaseNeeded": bool(missing) or release is None, "manifestNeeded": not in_manifest}
+    result["releaseRepair"] = tagged and result["releaseNeeded"]
+    if result["releaseNeeded"] or not in_manifest:
         section_for(sections, version)
-    if not released:
+    if not tagged:
         previous = [(version_tuple(v), f"tag v{v}") for v in tag_versions(tags)]
         previous += [(version_tuple(v)[:3], f"manifest {v}") for v in listed]
         newer = [label for value, label in previous if value >= version_tuple(version)]
         if newer:
             raise ReleaseError(f"version {version} has no tag but is not above {', '.join(sorted(newer))}; "
                                "bump <Version> in the csproj")
+    if publishing and result["releaseRepair"] and not tag_at_head:
+        state = f"is missing {', '.join(missing)}" if release is not None else "does not exist"
+        raise ReleaseError(f"tag {tag} points at {tag_commit or 'an unknown commit'}, not the commit being built "
+                           f"({head}), and its release {state}; the files tested here do not belong to that tag. "
+                           "Complete the release by hand or bump <Version>")
     result["publishNeeded"] = result["releaseNeeded"] or result["manifestNeeded"]
     return result
 
@@ -164,7 +193,7 @@ def render_notes(version: str, sections: dict, tests: int, checks: int, jellyfin
 2. Extract it into the `Jellyfin.Plugin.Edl` folder under your Jellyfin data directory's `plugins` folder, replacing any existing plugin files.
 3. Start Jellyfin and confirm **{PLUGIN_NAME}** {version} appears under **Dashboard → Plugins**.
 
-The ZIP was tested on Jellyfin {jellyfin}. All {tests} .NET tests passed, and the build passed all {checks} HTTP checks on a disposable Jellyfin server. `SHA256SUMS.txt` contains the download checksum.
+The ZIP was tested on Jellyfin {jellyfin}. All {tests} .NET tests passed, and the packaged ZIP passed all {checks} HTTP checks on a disposable Jellyfin server. `SHA256SUMS.txt` contains the download checksum.
 """
 
 
@@ -220,7 +249,23 @@ def trx_passed(text: str) -> int:
     return passed
 
 
-def drive_checks(evidence_dir: Path) -> int:
+def live_checks(evidence_dir: Path, plugin_dir: Path) -> int:
+    """Return the passed live check count, failing unless the run deployed exactly the files in plugin_dir.
+
+    run.json must record a prebuilt deployment of plugin_dir whose file hashes equal those files, doctor
+    must have found that DLL inside the server, and every drive check must have passed.
+    """
+    run = json.loads((evidence_dir / "run.json").read_text())
+    files = {path.name: digest(path, "sha256") for path in sorted(plugin_dir.iterdir())}
+    if run.get("pluginSource") != "prebuilt" or Path(run.get("pluginDir", "")).resolve() != plugin_dir.resolve():
+        raise ReleaseError(f"the live check did not deploy {plugin_dir}; run verify.py with --plugin-dir")
+    if run.get("pluginFiles") != files:
+        raise ReleaseError(f"the live check deployed {run.get('pluginFiles')}, not the files in {plugin_dir}: {files}")
+    doctor = json.loads((evidence_dir / "doctor.json").read_text())
+    deployed = next((check for check in doctor.get("checks", []) if check.get("check") == DEPLOYED_DLL_CHECK), {})
+    detail = deployed.get("detail") or [""]
+    if not deployed.get("ok") or detail[0] != files[DLL_NAME]:
+        raise ReleaseError(f"doctor did not find {DLL_NAME} {files[DLL_NAME]} deployed: {deployed or 'no check'}")
     drive = json.loads((evidence_dir / "drive.json").read_text())
     checks = drive.get("checks", [])
     if not drive.get("ok") or not checks or not all(check.get("ok") for check in checks):
@@ -228,9 +273,24 @@ def drive_checks(evidence_dir: Path) -> int:
     return len(checks)
 
 
+def git(*args: str) -> str:
+    return subprocess.run(["git", "-C", str(ROOT), *args], capture_output=True, text=True, check=True).stdout.strip()
+
+
+def github_release(tag: str, repo: str) -> dict | None:
+    """Look up the GitHub release for tag with gh; None when it does not exist."""
+    result = subprocess.run(["gh", "release", "view", tag, "-R", repo, "--json", "assets,isDraft"],
+                            capture_output=True, text=True)
+    if result.returncode != 0:
+        if "release not found" in result.stderr.lower():
+            return None
+        raise ReleaseError(f"could not look up release {tag}: {result.stderr.strip()}")
+    data = json.loads(result.stdout)
+    return {"assets": [asset["name"] for asset in data.get("assets", [])], "isDraft": bool(data.get("isDraft"))}
+
+
 def git_tags() -> list:
-    return subprocess.run(["git", "-C", str(ROOT), "tag", "--list", "v*"],
-                          capture_output=True, text=True, check=True).stdout.split()
+    return git("tag", "--list", "v*").split()
 
 
 def write_outputs(values: dict) -> None:
@@ -238,7 +298,11 @@ def write_outputs(values: dict) -> None:
     if path:
         with open(path, "a", encoding="utf-8") as handle:
             for key, value in values.items():
-                handle.write(f"{key}={str(value).lower() if isinstance(value, bool) else value}\n")
+                if isinstance(value, bool):
+                    value = str(value).lower()
+                elif isinstance(value, list):
+                    value = ",".join(value)
+                handle.write(f"{key}={value}\n")
 
 
 def main(argv: list) -> int:
@@ -250,10 +314,15 @@ def main(argv: list) -> int:
     if command == "version" and not args:
         print(json.dumps(project, indent=2))
         write_outputs(project)
-    elif command == "plan" and not args:
+    elif command == "plan" and args in ([], ["--publishing"]):
         listed = manifest_versions(json.loads(MANIFEST.read_text()))
         sections = changelog_sections(CHANGELOG.read_text()) if CHANGELOG.exists() else {}
-        result = plan(project["version"], git_tags(), listed, sections)
+        tag, tags = f"v{project['version']}", git_tags()
+        tagged = tag in tags
+        release = github_release(tag, os.environ.get("GITHUB_REPOSITORY", DEFAULT_REPO))
+        tag_commit = git("rev-list", "-n", "1", f"refs/tags/{tag}") if tagged else None
+        result = plan(project["version"], tags, listed, sections, release, tag_commit, git("rev-parse", "HEAD"),
+                      publishing=bool(args))
         print(json.dumps(result, indent=2))
         write_outputs(result)
     elif command == "notes" and len(args) == 3:
@@ -274,8 +343,8 @@ def main(argv: list) -> int:
         print(digest(Path(args[0]), "md5"))
     elif command == "test-count" and len(args) == 1:
         print(trx_passed(Path(args[0]).read_text()))
-    elif command == "check-count" and len(args) == 1:
-        print(drive_checks(Path(args[0])))
+    elif command == "live-check" and len(args) == 2:
+        print(live_checks(Path(args[0]), Path(args[1])))
     else:
         print(__doc__, file=sys.stderr)
         return 64

@@ -148,6 +148,43 @@ def build_plugin(run_id: str, repo: Path, scratch: Path, log: Path) -> Path:
     return staged
 
 
+def prebuilt_files(source: Path) -> list:
+    """Return the names of a prebuilt plugin folder's files, such as an extracted release ZIP.
+
+    Raises ValueError unless source is a real directory holding only regular files, including
+    every name in PLUGIN_FILES, so the deployed folder is exactly what the caller supplied.
+    """
+    if not stat.S_ISDIR(os.lstat(source).st_mode):
+        raise ValueError(f"--plugin-dir must be a directory, not a symbolic link: {source}")
+    names = sorted(entry.name for entry in source.iterdir())
+    odd = [name for name in names if not stat.S_ISREG(os.lstat(source / name).st_mode)]
+    if odd:
+        raise ValueError(f"--plugin-dir may hold only regular files; found {odd}")
+    missing = [name for name in PLUGIN_FILES if name not in names]
+    if missing:
+        raise ValueError(f"--plugin-dir lacks {missing}")
+    return names
+
+
+def plugin_dir(value: str) -> Path:
+    """Resolve --plugin-dir to a real directory of regular files that includes every staged plugin file."""
+    path = Path(value).absolute()
+    try:
+        prebuilt_files(path)
+    except OSError as error:
+        raise ValueError(f"--plugin-dir {value}: {error.strerror or error}") from error
+    return path
+
+
+def stage_prebuilt(source: Path, scratch: Path) -> Path:
+    """Stage every file of a prebuilt plugin folder byte for byte instead of building the checkout."""
+    staged = scratch / "config-seed" / "plugins" / PLUGIN_DIR
+    staged.mkdir(parents=True)
+    for name in prebuilt_files(source):
+        shutil.copyfile(source / name, staged / name, follow_symlinks=False)
+    return staged
+
+
 def generate_video(run_id: str, scratch: Path, log: Path) -> Path:
     """Encode a two-second synthetic test pattern with the Jellyfin image's own FFmpeg."""
     out = scratch / "video"

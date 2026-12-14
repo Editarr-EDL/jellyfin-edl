@@ -1,8 +1,9 @@
 name: Release
 
-# Every run tests, packages, and live-checks the plugin, then previews the release.
-# A push to main, or a manual run on main, publishes when the csproj <Version> has
-# no tag yet, or when its release exists but manifest.json does not list it yet.
+# Every run tests, packages, and live-checks the files in the plugin ZIP, then previews the
+# release. A push to main, or a manual run on main, publishes when the csproj <Version> has
+# no tag yet, repairs its release when the release or an asset is missing, and adds the
+# version to manifest.json when the catalog lacks it.
 
 on:
   pull_request:
@@ -32,10 +33,13 @@ jobs:
     name: Test, package, and live-check
     runs-on: ubuntu-24.04
     timeout-minutes: 60
+    env:
+      GH_TOKEN: ${{ github.token }}
     outputs:
       version: ${{ steps.plan.outputs.version }}
       tag: ${{ steps.plan.outputs.tag }}
       release-needed: ${{ steps.plan.outputs.releaseNeeded }}
+      release-repair: ${{ steps.plan.outputs.releaseRepair }}
       publish-needed: ${{ steps.plan.outputs.publishNeeded }}
       sha256: ${{ steps.package.outputs.sha256 }}
       md5: ${{ steps.package.outputs.md5 }}
@@ -51,12 +55,18 @@ jobs:
       - name: Unit-test the release tooling
         run: python3 -m unittest scripts/test_release.py
 
-      # Fails when <Version> has no tag yet but lacks a CHANGELOG section or is not above every release.
+      # Fails when <Version> needs a release but lacks a CHANGELOG section, when a new <Version>
+      # is not above every release, and, before publishing, when an incomplete release's tag
+      # is not this commit.
       - name: Plan the release
         id: plan
         run: |
           mkdir -p artifacts
-          python3 scripts/release.py plan | tee artifacts/plan.json
+          publishing=()
+          if [ "$GITHUB_REF" = refs/heads/main ] && [ "$GITHUB_EVENT_NAME" != pull_request ]; then
+            publishing=(--publishing)
+          fi
+          python3 scripts/release.py plan "${publishing[@]}" | tee artifacts/plan.json
 
       - name: Run .NET tests
         id: tests
@@ -82,16 +92,23 @@ jobs:
             echo "md5=$(python3 ../../scripts/release.py md5 "$zip")"
           } >> "$GITHUB_OUTPUT"
           unzip -l "$zip"
+          mkdir -p ../zip-contents
+          unzip -q "$zip" -d ../zip-contents
+          echo "dll-sha256=$(sha256sum ../zip-contents/Jellyfin.Plugin.Edl.dll | cut -d ' ' -f 1)" >> "$GITHUB_OUTPUT"
 
-      - name: Live-check on a disposable Jellyfin server
+      # Deploys the files extracted from the ZIP, not a fresh build, and fails unless the
+      # DLL that doctor found inside the server is the ZIP's DLL.
+      - name: Live-check the packaged files on a disposable Jellyfin server
         id: live
         run: |
-          python3 .github/skills/verify-jellyfin-edl/scripts/verify.py run 2>&1 | tee artifacts/verify-run.log
+          python3 .github/skills/verify-jellyfin-edl/scripts/verify.py run --plugin-dir artifacts/zip-contents 2>&1 \
+            | tee artifacts/verify-run.log
           evidence="$(sed -n 's/^evidence: //p' artifacts/verify-run.log | tail -n 1)"
+          checks="$(python3 scripts/release.py live-check "$evidence" artifacts/zip-contents)"
+          echo "Live check deployed the ZIP's DLL ${{ steps.package.outputs.dll-sha256 }}; $checks checks passed."
           {
             echo "evidence=$evidence"
-            echo "checks=$(python3 scripts/release.py check-count "$evidence")"
-            echo "plugin-sha256=$(jq -r .pluginSha256 "$evidence/run.json")"
+            echo "checks=$checks"
             echo "dirty-paths=$(jq -r .dirtyPaths "$evidence/run.json")"
           } >> "$GITHUB_OUTPUT"
 
@@ -100,9 +117,11 @@ jobs:
           VERSION: ${{ steps.plan.outputs.version }}
           RELEASE_NEEDED: ${{ steps.plan.outputs.releaseNeeded }}
           MANIFEST_NEEDED: ${{ steps.plan.outputs.manifestNeeded }}
+          RELEASE_REPAIR: ${{ steps.plan.outputs.releaseRepair }}
+          MISSING_ASSETS: ${{ steps.plan.outputs.missingAssets }}
           TESTS: ${{ steps.tests.outputs.count }}
           CHECKS: ${{ steps.live.outputs.checks }}
-          PLUGIN_SHA256: ${{ steps.live.outputs.plugin-sha256 }}
+          DLL_SHA256: ${{ steps.package.outputs.dll-sha256 }}
           DIRTY_PATHS: ${{ steps.live.outputs.dirty-paths }}
           ZIP: ${{ steps.package.outputs.zip }}
           SHA256: ${{ steps.package.outputs.sha256 }}
@@ -113,9 +132,9 @@ jobs:
             echo "## Jellyfin EDL plugin $VERSION"
             echo
             echo "- .NET tests passed: $TESTS"
-            echo "- Live HTTP checks passed: $CHECKS (live build DLL SHA-256 \`$PLUGIN_SHA256\`, uncommitted paths: $DIRTY_PATHS)"
+            echo "- Live HTTP checks passed on the ZIP's files: $CHECKS (deployed DLL SHA-256 \`$DLL_SHA256\`, uncommitted paths: $DIRTY_PATHS)"
             echo "- \`$ZIP\`: SHA-256 \`$SHA256\`, MD5 \`$MD5\`"
-            echo "- Release needed: $RELEASE_NEEDED. Catalog update needed: $MANIFEST_NEEDED."
+            echo "- Release needed: $RELEASE_NEEDED (repair of an existing tag: $RELEASE_REPAIR; missing assets: ${MISSING_ASSETS:-none}). Catalog update needed: $MANIFEST_NEEDED."
             echo
             echo '```json'
             cat artifacts/plan.json
@@ -159,6 +178,7 @@ jobs:
             artifacts/test-results/
             artifacts/verify-run.log
             artifacts/verify/
+            artifacts/zip-contents/
           if-no-files-found: warn
 
   publish:
@@ -192,17 +212,44 @@ jobs:
           name: release-files
           path: dist
 
-      - name: Create the GitHub release
+      # Creates the tag and release, or completes an existing one. An existing tag must point at
+      # this commit, and an existing asset is never replaced; it must equal the verified file.
+      - name: Create or complete the GitHub release
         if: needs.verify.outputs.release-needed == 'true'
         run: |
-          if gh release view "$TAG" > /dev/null 2>&1; then
-            echo "Release $TAG already exists; not creating it again."
-          else
-            gh release create "$TAG" "dist/$ZIP" dist/SHA256SUMS.txt \
-              --target "$GITHUB_SHA" \
+          tag_args=(--target "$GITHUB_SHA")
+          if git rev-parse --quiet --verify "refs/tags/$TAG" > /dev/null; then
+            tag_commit="$(git rev-list -n 1 "refs/tags/$TAG")"
+            if [ "$tag_commit" != "$GITHUB_SHA" ]; then
+              echo "::error::Tag $TAG points at $tag_commit, not $GITHUB_SHA, so the verified files do not belong to it. Complete the release by hand or bump <Version>."
+              exit 1
+            fi
+            tag_args=(--verify-tag)
+          fi
+          if ! gh release view "$TAG" --json tagName > /dev/null; then
+            gh release create "$TAG" "dist/$ZIP" dist/SHA256SUMS.txt "${tag_args[@]}" \
               --title "Jellyfin EDL Plugin $TAG" \
               --notes-file dist/release-notes.md
+            echo "Created release $TAG with the verified files." | tee -a "$GITHUB_STEP_SUMMARY"
+            exit 0
           fi
+          existing="$(gh release view "$TAG" --json assets --jq '.assets[].name')"
+          upload=()
+          for asset in "$ZIP" SHA256SUMS.txt; do
+            if grep -qxF "$asset" <<< "$existing"; then
+              gh release download "$TAG" --pattern "$asset" --dir existing
+              if ! cmp -s "existing/$asset" "dist/$asset"; then
+                echo "::error::Release $TAG already has a different $asset; not replacing it."
+                exit 1
+              fi
+            else
+              upload+=("dist/$asset")
+            fi
+          done
+          if [ "${#upload[@]}" -gt 0 ]; then
+            gh release upload "$TAG" "${upload[@]}"
+          fi
+          echo "Completed release $TAG; uploaded: ${upload[*]:-nothing}." | tee -a "$GITHUB_STEP_SUMMARY"
 
       # A new release must serve the exact verified ZIP. An earlier release keeps its own asset,
       # which then supplies the catalog checksum.

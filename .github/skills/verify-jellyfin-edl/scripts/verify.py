@@ -5,9 +5,9 @@ Usage:
   verify.py test [--filter EXPR] [--old-glibc]
                                      dotnet test in a disposable SDK container, or with that
                                      SDK in Rocky Linux 8 (glibc 2.28) for --old-glibc
-  verify.py run [--inject-failure] [--port N]
+  verify.py run [--inject-failure] [--port N] [--plugin-dir DIR]
                                      launch, doctor, drive, then always clean up
-  verify.py launch [--interop DIR] [--port N]
+  verify.py launch [--interop DIR] [--port N] [--plugin-dir DIR]
                                      start an instance and print its evidence dir; --interop
                                      serves the caller's media tree DIR instead of the fixture
   verify.py doctor EVIDENCE_DIR      read-only health check of a launched instance
@@ -18,6 +18,8 @@ Usage:
   verify.py cleanup-label KEY=VALUE  clean up every run launched with --label KEY=VALUE,
                                      including one whose launch was killed before it finished
 
+--plugin-dir DIR deploys the files in DIR, such as an extracted release ZIP, instead of
+building the checkout.
 Every command accepts --label KEY=VALUE (repeatable) to add a Docker label to all it creates.
 `launch` prints its evidence directory before starting anything, and again when ready.
 
@@ -114,7 +116,9 @@ def command_test(argv: list) -> int:
 def launch(directory: Path, run: dict) -> None:
     """Start a labelled server with this build and two users; lay out the fixture or index an interop tree."""
     log = directory / "docker.log"
-    run["images"] = instance.preflight([instance.SDK_IMAGE, instance.JELLYFIN_IMAGE])
+    prebuilt = run.get("pluginDir")
+    run["pluginSource"] = "prebuilt" if prebuilt else "build"
+    run["images"] = instance.preflight([instance.JELLYFIN_IMAGE] if prebuilt else [instance.SDK_IMAGE, instance.JELLYFIN_IMAGE])
     manifest = library.load_manifest(FIXTURE)
     scratch = instance.new_scratch(run["runId"])
     run_id = run["runId"]
@@ -123,8 +127,12 @@ def launch(directory: Path, run: dict) -> None:
                 "volumes": [f"{run_id}-config", f"{run_id}-cache"], "image": instance.JELLYFIN_IMAGE,
                 "imageTag": instance.JELLYFIN_TAG, "stopped": False})
     save(directory, run)
-    staged = instance.build_plugin(run_id, REPO, scratch, directory / "build.log")
+    if prebuilt:
+        staged = instance.stage_prebuilt(Path(prebuilt), scratch)
+    else:
+        staged = instance.build_plugin(run_id, REPO, scratch, directory / "build.log")
     run["pluginSha256"] = sha256_file(staged / "Jellyfin.Plugin.Edl.dll")
+    run["pluginFiles"] = {path.name: sha256_file(path) for path in sorted(staged.iterdir())}
     video = None if run.get("interop") else instance.generate_video(run_id, scratch, log)
     (scratch / "media").mkdir()
     run["port"] = instance.start(run, log)
@@ -354,9 +362,19 @@ def cleanup_label(label: str) -> bool:
 
 
 def command_run(argv: list) -> int:
+    prebuilt = None
+    if "--plugin-dir" in argv:
+        at = argv.index("--plugin-dir") + 1
+        try:
+            prebuilt = str(instance.plugin_dir(argv[at] if at < len(argv) else ""))
+        except ValueError as error:
+            print(error)
+            return 64
     directory, run = new_run("jellyfin-http")
     if "--port" in argv:
         run["hostPort"] = int(argv[argv.index("--port") + 1])
+    if prebuilt:
+        run["pluginDir"] = prebuilt
     run["labels"] = instance.EXTRA_LABELS
     save(directory, run)
     code = 1
@@ -378,6 +396,7 @@ def command_run(argv: list) -> int:
     if not clean:
         code = code or 1
     print(f"{['PASS', 'FAIL', 'BLOCKED'][code]} jellyfin-http commit {run['commit']} {run.get('error', '')}\n"
+          f"plugin: {run.get('pluginSource', 'build')} {run.get('pluginDir', '')} DLL {run.get('pluginSha256', 'unknown')}\n"
           f"evidence: {directory}\ncleanup clean: {clean}")
     return code
 
@@ -401,10 +420,17 @@ def main(argv: list) -> int:
         return command_run(rest)
     if command == "launch":
         options = dict(zip(rest[::2], rest[1::2]))
-        if len(rest) % 2 or set(options) - {"--interop", "--port"}:
+        if len(rest) % 2 or set(options) - {"--interop", "--port", "--plugin-dir"}:
             print(__doc__)
             return 64
+        try:
+            prebuilt = str(instance.plugin_dir(options["--plugin-dir"])) if "--plugin-dir" in options else None
+        except ValueError as error:
+            print(error)
+            return 64
         directory, run = new_run("jellyfin-interop" if "--interop" in options else "jellyfin-http")
+        if prebuilt:
+            run["pluginDir"] = prebuilt
         try:
             if "--interop" in options:
                 run["interop"] = str(interop_tree(options["--interop"]))

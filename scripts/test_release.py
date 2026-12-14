@@ -95,23 +95,72 @@ class ParsingTests(unittest.TestCase):
             self.assertNotIn("\n", release.catalog_changelog(sections, version))
 
 
+COMPLETE = {"assets": ["Jellyfin.Plugin.Edl-1.0.1.zip", "SHA256SUMS.txt"], "isDraft": False}
+HEAD = "a" * 40
+
+
 class PlanTests(unittest.TestCase):
     sections = {"1.0.1": "Fix.", "1.0.0": "Initial."}
+
+    def released(self, github=COMPLETE, listed=("1.0.0.0",), tag_commit=HEAD, publishing=False, sections=None):
+        """Plan 1.0.1 with tag v1.0.1 at tag_commit and its GitHub release github, building HEAD."""
+        return release.plan("1.0.1", ["v1.0.0", "v1.0.1"], list(listed),
+                            self.sections if sections is None else sections, github, tag_commit, HEAD, publishing)
 
     def test_new_version_needs_release_and_manifest(self):
         result = release.plan("1.0.1", ["v1.0.0"], ["1.0.0.0"], self.sections)
         self.assertTrue(result["releaseNeeded"] and result["manifestNeeded"] and result["publishNeeded"])
         self.assertEqual(result["tag"], "v1.0.1")
 
+    def test_new_version_lists_both_assets_as_missing(self):
+        result = release.plan("1.0.1", ["v1.0.0"], ["1.0.0.0"], self.sections)
+        self.assertEqual(result["missingAssets"], ["Jellyfin.Plugin.Edl-1.0.1.zip", "SHA256SUMS.txt"])
+        self.assertFalse(result["releaseExists"] or result["releaseRepair"] or result["tagExists"])
+
     def test_released_but_unlisted_heals_manifest_only(self):
-        result = release.plan("1.0.1", ["v1.0.0", "v1.0.1"], ["1.0.0.0"], self.sections)
-        self.assertFalse(result["releaseNeeded"])
+        result = self.released(tag_commit="b" * 40, publishing=True)
+        self.assertFalse(result["releaseNeeded"] or result["releaseRepair"])
         self.assertTrue(result["manifestNeeded"] and result["publishNeeded"])
 
     def test_released_and_listed_needs_nothing(self):
-        result = release.plan("1.0.1", ["v1.0.0", "v1.0.1"], ["1.0.1.0", "1.0.0.0"], {})
+        result = self.released(listed=("1.0.1.0", "1.0.0.0"), tag_commit="b" * 40, publishing=True, sections={})
         self.assertFalse(result["publishNeeded"])
         self.assertFalse(result["changelogHasVersion"])
+
+    def test_tag_without_release_is_repaired_from_its_own_commit(self):
+        result = self.released(github=None, publishing=True)
+        self.assertTrue(result["releaseNeeded"] and result["releaseRepair"] and result["tagAtHead"])
+        self.assertFalse(result["releaseExists"])
+        self.assertEqual(result["missingAssets"], ["Jellyfin.Plugin.Edl-1.0.1.zip", "SHA256SUMS.txt"])
+
+    def test_release_missing_an_asset_is_repaired_from_its_own_commit(self):
+        for present, missing in ((["SHA256SUMS.txt"], ["Jellyfin.Plugin.Edl-1.0.1.zip"]),
+                                 (["Jellyfin.Plugin.Edl-1.0.1.zip", "notes.txt"], ["SHA256SUMS.txt"])):
+            result = self.released(github={"assets": present, "isDraft": False},
+                                   listed=("1.0.1.0", "1.0.0.0"), publishing=True)
+            self.assertEqual(result["missingAssets"], missing)
+            self.assertTrue(result["releaseRepair"] and result["publishNeeded"])
+            self.assertFalse(result["manifestNeeded"])
+
+    def test_incomplete_release_on_another_commit_fails_only_when_publishing(self):
+        result = self.released(github=None, tag_commit="b" * 40)
+        self.assertTrue(result["releaseRepair"])
+        self.assertFalse(result["tagAtHead"])
+        with self.assertRaisesRegex(release.ReleaseError, "release does not exist; the files tested here"):
+            self.released(github=None, tag_commit="b" * 40, publishing=True)
+        with self.assertRaisesRegex(release.ReleaseError, "is missing SHA256SUMS.txt"):
+            self.released(github={"assets": ["Jellyfin.Plugin.Edl-1.0.1.zip"], "isDraft": False},
+                          tag_commit="b" * 40, publishing=True)
+
+    def test_repair_requires_a_changelog_section(self):
+        with self.assertRaisesRegex(release.ReleaseError, "no '## 1.0.1' section"):
+            self.released(github=None, listed=("1.0.1.0",), sections={})
+
+    def test_draft_or_tagless_release_fails(self):
+        with self.assertRaisesRegex(release.ReleaseError, "is a draft"):
+            self.released(github={"assets": [], "isDraft": True})
+        with self.assertRaisesRegex(release.ReleaseError, "tag v1.0.1 does not"):
+            release.plan("1.0.1", ["v1.0.0"], ["1.0.0.0"], self.sections, COMPLETE)
 
     def test_bump_without_changelog_fails(self):
         with self.assertRaisesRegex(release.ReleaseError, "no '## 1.0.2' section"):
@@ -139,7 +188,7 @@ class NotesTests(unittest.TestCase):
         self.assertIn("update **EDL Sidecar API** to 1.2.3", notes)
         self.assertIn("download `Jellyfin.Plugin.Edl-1.2.3.zip`", notes)
         self.assertIn("**EDL Sidecar API** 1.2.3 appears", notes)
-        self.assertIn("tested on Jellyfin 12.0.0. All 289 .NET tests passed, and the build passed all 207 HTTP checks",
+        self.assertIn("tested on Jellyfin 12.0.0. All 289 .NET tests passed, and the packaged ZIP passed all 207 HTTP checks",
                       notes)
         self.assertTrue(notes.endswith("checksum.\n"))
 
@@ -220,19 +269,49 @@ class DigestAndEvidenceTests(unittest.TestCase):
         with self.assertRaisesRegex(release.ReleaseError, "0 of 0"):
             release.trx_passed(trx.format(t=0, p=0))
 
-    def test_drive_checks(self):
-        (self.dir / "drive.json").write_text(json.dumps({"ok": True, "checks": [{"ok": True}] * 207}))
-        self.assertEqual(release.drive_checks(self.dir), 207)
-        (self.dir / "drive.json").write_text(json.dumps({"ok": False, "checks": [{"ok": False}]}))
-        with self.assertRaisesRegex(release.ReleaseError, "every check"):
-            release.drive_checks(self.dir)
+    def live_evidence(self, **changes):
+        plugin = self.dir / "plugin"
+        plugin.mkdir(exist_ok=True)
+        (plugin / "Jellyfin.Plugin.Edl.dll").write_bytes(b"dll")
+        (plugin / "LICENSE").write_bytes(b"license")
+        dll = release.digest(plugin / "Jellyfin.Plugin.Edl.dll", "sha256")
+        files = {"Jellyfin.Plugin.Edl.dll": dll, "LICENSE": release.digest(plugin / "LICENSE", "sha256")}
+        records = {
+            "run.json": {"pluginSource": "prebuilt", "pluginDir": str(plugin), "pluginFiles": files},
+            "doctor.json": {"ok": True, "checks": [{"check": "deployed DLL is this build", "ok": True,
+                                                    "detail": [dll, "/config/plugins/x/Jellyfin.Plugin.Edl.dll"]}]},
+            "drive.json": {"ok": True, "checks": [{"ok": True}] * 207},
+        }
+        for name, change in changes.items():
+            change(records[name + ".json"])
+        for name, record in records.items():
+            (self.dir / name).write_text(json.dumps(record))
+        return plugin
+
+    def test_live_check_counts_a_run_of_the_packaged_files(self):
+        plugin = self.live_evidence()
+        self.assertEqual(release.live_checks(self.dir, plugin), 207)
+
+    def test_live_check_rejects_a_run_that_did_not_test_the_packaged_files(self):
+        cases = {
+            "did not deploy": {"run": lambda r: r.update(pluginSource="build")},
+            "deployed {": {"run": lambda r: r["pluginFiles"].update(LICENSE="0" * 64)},
+            "doctor did not find": {"doctor": lambda d: d["checks"][0].update(detail=["0" * 64])},
+            "no check": {"doctor": lambda d: d.update(checks=[])},
+            "every check": {"drive": lambda d: d.update(ok=False)},
+        }
+        for message, change in cases.items():
+            with self.subTest(message):
+                plugin = self.live_evidence(**change)
+                with self.assertRaisesRegex(release.ReleaseError, message):
+                    release.live_checks(self.dir, plugin)
 
     def test_outputs_written_for_github(self):
         output = self.dir / "out"
         os.environ["GITHUB_OUTPUT"] = str(output)
         self.addCleanup(os.environ.pop, "GITHUB_OUTPUT")
-        release.write_outputs({"publishNeeded": True, "version": "1.2.3"})
-        self.assertEqual(output.read_text(), "publishNeeded=true\nversion=1.2.3\n")
+        release.write_outputs({"publishNeeded": True, "version": "1.2.3", "missingAssets": ["a.zip", "b.txt"]})
+        self.assertEqual(output.read_text(), "publishNeeded=true\nversion=1.2.3\nmissingAssets=a.zip,b.txt\n")
 
 
 if __name__ == "__main__":
