@@ -15,8 +15,14 @@ on:
 permissions:
   contents: read
 
+# A group holds one pending run and replaces it with the next, so commits on main get a group
+# each and every merged version runs. Concurrent runs are safe: publish-release.sh and
+# push-catalog-entry.sh handle another run publishing the same version or the catalog first.
+# Pull requests share a group per ref and cancel superseded runs.
 concurrency:
-  group: release-${{ github.ref }}
+  group: >-
+    release-${{ github.event_name == 'pull_request'
+    && format('pr-{0}', github.ref) || format('commit-{0}', github.sha) }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 defaults:
@@ -212,45 +218,13 @@ jobs:
           name: release-files
           path: dist
 
-      # Creates the tag and release, or completes an existing one. An existing tag must point at
-      # this commit. Published assets are never replaced: release.py reconcile derives a missing
-      # SHA256SUMS.txt from a published ZIP holding the tested DLL, and uploads the tested ZIP
-      # only if a published SHA256SUMS.txt lists its checksum.
+      # Creates the release for this commit, waits for one another run is publishing, leaves a
+      # complete release alone, and completes an incomplete one only when its tag names this
+      # commit. Published assets are never replaced; see scripts/publish-release.sh.
       - name: Create or complete the GitHub release
         id: release
         if: needs.verify.outputs.release-needed == 'true'
-        run: |
-          tag_args=(--target "$GITHUB_SHA")
-          if git rev-parse --quiet --verify "refs/tags/$TAG" > /dev/null; then
-            tag_commit="$(git rev-list -n 1 "refs/tags/$TAG")"
-            if [ "$tag_commit" != "$GITHUB_SHA" ]; then
-              echo "::error::Tag $TAG points at $tag_commit, not $GITHUB_SHA, so the verified files do not belong to it. Complete the release by hand or bump <Version>."
-              exit 1
-            fi
-            tag_args=(--verify-tag)
-          fi
-          if ! gh release view "$TAG" --json tagName > /dev/null; then
-            gh release create "$TAG" "dist/$ZIP" dist/SHA256SUMS.txt "${tag_args[@]}" \
-              --title "Jellyfin EDL Plugin $TAG" \
-              --notes-file dist/release-notes.md
-            echo "zipSource=verified" >> "$GITHUB_OUTPUT"
-            echo "Created release $TAG with the verified files." | tee -a "$GITHUB_STEP_SUMMARY"
-            exit 0
-          fi
-          mkdir -p existing
-          gh release view "$TAG" --json assets --jq '.assets[].name' > existing-assets.txt
-          for asset in "$ZIP" SHA256SUMS.txt; do
-            if grep -qxF "$asset" existing-assets.txt; then
-              gh release download "$TAG" --pattern "$asset" --dir existing
-            fi
-          done
-          python3 scripts/release.py reconcile "$VERSION" dist existing upload
-          shopt -s nullglob
-          upload=(upload/*)
-          if [ "${#upload[@]}" -gt 0 ]; then
-            gh release upload "$TAG" "${upload[@]}"
-          fi
-          echo "Completed release $TAG; uploaded: ${upload[*]:-nothing}." | tee -a "$GITHUB_STEP_SUMMARY"
+        run: scripts/publish-release.sh "$VERSION" dist 2>&1 | tee -a "$GITHUB_STEP_SUMMARY"
 
       # A ZIP uploaded by this run must be the exact verified ZIP. A ZIP published earlier keeps
       # its own bytes, which then supply the catalog checksum.

@@ -148,24 +148,27 @@ def plan(version: str, tags: list, listed: list, sections: dict, release: dict |
     sections, release the GitHub release for v<version> as {"assets": [names], "isDraft": bool}
     or None, tag_commit the commit the tag points at, and head the commit being built.
 
-    A release is needed when the tag, the release, or one of its two assets is missing. A new tag
-    requires a CHANGELOG section and a version above every tagged and listed one. An existing tag
-    whose release is incomplete is repaired only from its own commit, so with publishing a tag
-    elsewhere fails. A manifest update is needed whenever the catalog lacks the version.
+    A release is needed when the tag, the published release, or one of its two assets is missing.
+    A draft, which another run creates while it uploads assets, still needs a release; publishing
+    waits for it. A new tag requires a CHANGELOG section and a version above every tagged and
+    listed one. An existing tag whose release is incomplete is repaired only from its own commit,
+    so with publishing a tag elsewhere fails. A complete release needs nothing, whichever commit
+    its tag names, so a later commit with the same version only adds a missing catalog entry. A
+    manifest update is needed whenever the catalog lacks the version.
     """
     tag = f"v{version}"
     tagged = tag in tags
-    if release is not None and release.get("isDraft"):
-        raise ReleaseError(f"release {tag} is a draft; publish or delete it before the workflow continues")
-    if release is not None and not tagged:
+    draft = release is not None and bool(release.get("isDraft"))
+    if release is not None and not draft and not tagged:
         raise ReleaseError(f"release {tag} exists but tag {tag} does not; fix the release by hand")
     missing = [name for name in release_assets(version) if release is None or name not in release.get("assets", [])]
     in_manifest = f"{version}.0" in listed
     tag_at_head = tagged and tag_commit is not None and tag_commit == head
     result = {"version": version, "tag": tag, "tagExists": tagged, "tagCommit": tag_commit or "",
-              "tagAtHead": tag_at_head, "releaseExists": release is not None, "missingAssets": missing,
+              "tagAtHead": tag_at_head, "releaseExists": release is not None and not draft,
+              "releaseDraft": draft, "missingAssets": missing,
               "manifestHasVersion": in_manifest, "changelogHasVersion": bool(sections.get(version)),
-              "releaseNeeded": bool(missing) or release is None, "manifestNeeded": not in_manifest}
+              "releaseNeeded": bool(missing) or release is None or draft, "manifestNeeded": not in_manifest}
     result["releaseRepair"] = tagged and result["releaseNeeded"]
     if result["releaseNeeded"] or not in_manifest:
         section_for(sections, version)
@@ -322,12 +325,17 @@ def main(argv: list) -> int:
         return 0 if argv else 64
     command, args = argv[0], argv[1:]
     if command == "apply-entry" and len(args) == 2:
-        # Reads no project files, so a copy of this script can edit a manifest in any checkout.
+        # apply-entry and reconcile read no project files, so a copy of this script works anywhere.
         manifest = Path(args[1])
         text, changed = add_manifest_entry(manifest.read_text(), json.loads(Path(args[0]).read_text()))
         if changed:
             manifest.write_text(text)
         print(json.dumps({"changed": changed}))
+        return 0
+    if command == "reconcile" and len(args) == 4:
+        result = reconcile(asset_name(args[0]), *(Path(arg) for arg in args[1:]))
+        print(json.dumps(result, indent=2))
+        write_outputs(result)
         return 0
     project = read_project(CSPROJ.read_text())
     if command == "version" and not args:
@@ -362,10 +370,6 @@ def main(argv: list) -> int:
         print(digest(Path(args[0]), "md5"))
     elif command == "test-count" and len(args) == 1:
         print(trx_passed(Path(args[0]).read_text()))
-    elif command == "reconcile" and len(args) == 4:
-        result = reconcile(asset_name(args[0]), *(Path(arg) for arg in args[1:]))
-        print(json.dumps(result, indent=2))
-        write_outputs(result)
     elif command == "live-check" and len(args) == 2:
         print(live_checks(Path(args[0]), Path(args[1])))
     else:

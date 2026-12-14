@@ -309,6 +309,11 @@ catalog updates.
    If another release pushes to `main` first, the entry is reapplied to the
    latest `main` and retried, keeping `versions` newest first.
 
+Every commit merged to `main` gets its own run, so merging several version bumps
+in quick succession publishes each of them. Runs for the same version are safe
+together: the first creates the release, and later runs wait for a draft, find
+the complete release, and only add a missing catalog entry.
+
 If a step failed partway, run the workflow manually on `main` (**Actions →
 Release → Run workflow**). A missing catalog entry is added from the existing
 release asset. A tag without a release, or a release missing its ZIP or

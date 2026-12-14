@@ -156,11 +156,30 @@ class PlanTests(unittest.TestCase):
         with self.assertRaisesRegex(release.ReleaseError, "no '## 1.0.1' section"):
             self.released(github=None, listed=("1.0.1.0",), sections={})
 
-    def test_draft_or_tagless_release_fails(self):
-        with self.assertRaisesRegex(release.ReleaseError, "is a draft"):
-            self.released(github={"assets": [], "isDraft": True})
+    def test_a_published_release_without_its_tag_fails(self):
         with self.assertRaisesRegex(release.ReleaseError, "tag v1.0.1 does not"):
             release.plan("1.0.1", ["v1.0.0"], ["1.0.0.0"], self.sections, COMPLETE)
+
+    def test_a_draft_another_run_is_publishing_still_needs_a_release(self):
+        draft = {"assets": ["Jellyfin.Plugin.Edl-1.0.1.zip"], "isDraft": True}
+        result = release.plan("1.0.1", ["v1.0.0"], ["1.0.0.0"], self.sections, draft, None, HEAD, True)
+        self.assertTrue(result["releaseDraft"] and result["releaseNeeded"] and result["publishNeeded"])
+        self.assertFalse(result["releaseExists"] or result["releaseRepair"])
+
+    def test_two_commits_with_the_same_new_version_both_plan_a_release(self):
+        # Commit X bumps to 1.0.1 and commit Y follows before X's run publishes; both runs plan
+        # the release, and publishing lets whichever finishes second find the complete release.
+        for head in ("x" * 40, "y" * 40):
+            result = release.plan("1.0.1", ["v1.0.0"], ["1.0.0.0"], self.sections, None, None, head, True)
+            self.assertTrue(result["releaseNeeded"] and not result["tagExists"])
+
+    def test_a_later_commit_finds_the_complete_release_and_only_lists_it(self):
+        # Commit Y planned after commit X published v1.0.1: its tag names X, not Y.
+        result = self.released(tag_commit="x" * 40, publishing=True)
+        self.assertFalse(result["tagAtHead"] or result["releaseNeeded"] or result["releaseRepair"])
+        self.assertTrue(result["manifestNeeded"])
+        listed = self.released(tag_commit="x" * 40, listed=("1.0.1.0", "1.0.0.0"), publishing=True)
+        self.assertFalse(listed["publishNeeded"])
 
     def test_bump_without_changelog_fails(self):
         with self.assertRaisesRegex(release.ReleaseError, "no '## 1.0.2' section"):
