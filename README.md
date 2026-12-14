@@ -191,6 +191,8 @@ runtime.
 
 - `src/Jellyfin.Plugin.Edl/`: plugin implementation
 - `tests/Jellyfin.Plugin.Edl.Tests/`: unit tests
+- `scripts/release.py`: release planning, notes, and catalog entries (tests in `scripts/test_release.py`)
+- `CHANGELOG.md`: release summaries and catalog changelog lines
 - `PLAN.md`: wave-based execution plan
 
 ## Build and Test (Docker)
@@ -285,14 +287,28 @@ Stop services:
 docker compose down
 ```
 
-## Publishing Catalog Updates
+## Releasing
 
-Upload the plugin ZIP to a public, versioned GitHub release, then add its entry
-at the top of `versions` in [`manifest.json`](manifest.json). Match `version` to
-the DLL's four-part assembly version and set `targetAbi` to the Jellyfin ABI
-used to build it. Set `sourceUrl` to the tagged release asset and compute
-`checksum` from that exact ZIP with `openssl dgst -md5 <plugin-zip>`. Keep the
-existing entries so Jellyfin can offer earlier compatible versions.
+The [Release workflow](.github/workflows/release.yml) publishes releases and
+catalog updates.
+
+1. Bump `<Version>` in `src/Jellyfin.Plugin.Edl/Jellyfin.Plugin.Edl.csproj`.
+2. Add a `## <version>` section at the top of [`CHANGELOG.md`](CHANGELOG.md).
+   Its first paragraph is the one-line catalog changelog, and the whole section
+   opens the release notes.
+3. Open a pull request. CI runs the release tooling and .NET tests, packages the
+   ZIP, live-checks the build on a disposable Jellyfin server, and dry-runs the
+   release notes and catalog entry in the job summary. It fails if the version
+   has no CHANGELOG section or is not above every released version.
+4. Merge. On `main`, the workflow tags `v<version>`, creates the GitHub release
+   with the tested ZIP and `SHA256SUMS.txt`, and commits the
+   [`manifest.json`](manifest.json) entry with the uploaded ZIP's MD5 checksum.
+
+If a release exists but its catalog entry is missing, for example after a failed
+push, run the workflow manually on `main` (**Actions → Release → Run workflow**).
+It adds the entry from the existing release asset. Each step skips work that is
+already done, so rerunning is safe. `python3 scripts/release.py --help` lists
+the steps it automates.
 
 ## Notes and Limitations
 
