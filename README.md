@@ -65,14 +65,12 @@ plugin with Editarr, follow the upgrade order in [Compatibility](#compatibility)
 - Editarr with multi-user support. Both sides follow the export layout contract
   `editarr-export-layout-1`. Its shared cases live in the
   `tests/fixtures/export-layout-v1/` directory. The verified pair is this
-  plugin at `9127daf` with Editarr `a617b836`, both on their
-  `multi-user/implementation` branches. The Editarr wave 17 combined run tested
-  this plugin with Editarr `f8122834`. That run passed the Editarr `verify.mjs
-  auth --plugin-interop` journey, which drives this repository's `verify.py
-  matrix`, and this repository's helper unit tests.
-  `a617b836` changes only formatting in Editarr test, script, and verifier
-  files. The commits after the pair in both repositories change only
-  documentation and task records.
+  plugin at `0f05c17` with Editarr `1136f8c` on `main`. That pair passed the
+  Editarr `verify.mjs auth --plugin-interop` journey, which drives this
+  repository's `verify.py matrix`, and this repository's `verify.py run`. A
+  separate `verify.py matrix` run served Editarr-exported MCF 1.1.1 files
+  byte for byte and rejected new categories under a 1.1.0 header with Editarr's
+  diagnostic.
 - MCF 1.1.1 needs plugin 1.0.1 or later. Editarr writes a 1.1.1 header when an
   exported cue uses one of the nine 1.1.1 categories, and otherwise writes 1.1.0.
   Plugin 1.0.0 rejects 1.1.1 files with `422` and `MCF version is not supported`,
