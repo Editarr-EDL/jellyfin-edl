@@ -1,0 +1,262 @@
+name: Release
+
+# Every run tests, packages, and live-checks the files in the plugin ZIP, then previews the
+# release. A push to main, or a manual run on main, publishes when the csproj <Version> has
+# no tag yet, repairs its release when the release or an asset is missing, and adds the
+# version to manifest.json when the catalog lacks it.
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# A group holds one pending run and replaces it with the next, so commits on main get a group
+# each and every merged version runs. Concurrent runs are safe: publish-release.sh and
+# push-catalog-entry.sh handle another run publishing the same version or the catalog first.
+# Pull requests share a group per ref and cancel superseded runs.
+concurrency:
+  group: >-
+    release-${{ github.event_name == 'pull_request'
+    && format('pr-{0}', github.ref) || format('commit-{0}', github.sha) }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  DOTNET_CLI_TELEMETRY_OPTOUT: "1"
+  DOTNET_NOLOGO: "1"
+  PYTHONDONTWRITEBYTECODE: "1"
+
+jobs:
+  verify:
+    name: Test, package, and live-check
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      GH_TOKEN: ${{ github.token }}
+    outputs:
+      version: ${{ steps.plan.outputs.version }}
+      tag: ${{ steps.plan.outputs.tag }}
+      release-needed: ${{ steps.plan.outputs.releaseNeeded }}
+      release-repair: ${{ steps.plan.outputs.releaseRepair }}
+      publish-needed: ${{ steps.plan.outputs.publishNeeded }}
+      sha256: ${{ steps.package.outputs.sha256 }}
+      md5: ${{ steps.package.outputs.md5 }}
+    steps:
+      # Full history and tags: plan compares <Version> with tags on this commit's history and the
+      # parent commit's <Version>, and fetches a release's tag created after this checkout.
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          fetch-tags: true
+
+      - uses: actions/setup-dotnet@v6
+        with:
+          dotnet-version: 10.0.x
+
+      - name: Unit-test the release tooling
+        run: python3 -m unittest discover -s scripts -p 'test_*.py'
+
+      # Fails when <Version> needs a release but lacks a CHANGELOG section, when a new <Version>
+      # is not above every release, and, before publishing, when an incomplete release's tag
+      # is not this commit.
+      - name: Plan the release
+        id: plan
+        run: |
+          mkdir -p artifacts
+          publishing=()
+          if [ "$GITHUB_REF" = refs/heads/main ] && [ "$GITHUB_EVENT_NAME" != pull_request ]; then
+            publishing=(--publishing)
+          fi
+          python3 scripts/release.py plan "${publishing[@]}" | tee artifacts/plan.json
+
+      - name: Run .NET tests
+        id: tests
+        run: |
+          dotnet test tests/Jellyfin.Plugin.Edl.Tests/Jellyfin.Plugin.Edl.Tests.csproj \
+            --logger "trx;LogFileName=dotnet-test.trx" --results-directory artifacts/test-results
+          echo "count=$(python3 scripts/release.py test-count artifacts/test-results/dotnet-test.trx)" >> "$GITHUB_OUTPUT"
+
+      - name: Package the plugin
+        id: package
+        env:
+          VERSION: ${{ steps.plan.outputs.version }}
+        run: |
+          scripts/package-plugin.sh
+          mkdir -p artifacts/release
+          zip="Jellyfin.Plugin.Edl-$VERSION.zip"
+          cp artifacts/packages/Jellyfin.Plugin.Edl.zip "artifacts/release/$zip"
+          cd artifacts/release
+          python3 ../../scripts/release.py sums "$zip" > SHA256SUMS.txt
+          {
+            echo "zip=$zip"
+            echo "sha256=$(cut -d ' ' -f 1 SHA256SUMS.txt)"
+            echo "md5=$(python3 ../../scripts/release.py md5 "$zip")"
+          } >> "$GITHUB_OUTPUT"
+          unzip -l "$zip"
+          mkdir -p ../zip-contents
+          unzip -q "$zip" -d ../zip-contents
+          echo "dll-sha256=$(sha256sum ../zip-contents/Jellyfin.Plugin.Edl.dll | cut -d ' ' -f 1)" >> "$GITHUB_OUTPUT"
+
+      # Deploys the files extracted from the ZIP, not a fresh build, and fails unless the
+      # DLL that doctor found inside the server is the ZIP's DLL.
+      - name: Live-check the packaged files on a disposable Jellyfin server
+        id: live
+        run: |
+          python3 .github/skills/verify-jellyfin-edl/scripts/verify.py run --plugin-dir artifacts/zip-contents 2>&1 \
+            | tee artifacts/verify-run.log
+          evidence="$(sed -n 's/^evidence: //p' artifacts/verify-run.log | tail -n 1)"
+          checks="$(python3 scripts/release.py live-check "$evidence" artifacts/zip-contents)"
+          echo "Live check deployed the ZIP's DLL ${{ steps.package.outputs.dll-sha256 }}; $checks checks passed."
+          {
+            echo "evidence=$evidence"
+            echo "checks=$checks"
+            echo "dirty-paths=$(jq -r .dirtyPaths "$evidence/run.json")"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Render release notes and preview the catalog entry
+        env:
+          VERSION: ${{ steps.plan.outputs.version }}
+          RELEASE_NEEDED: ${{ steps.plan.outputs.releaseNeeded }}
+          MANIFEST_NEEDED: ${{ steps.plan.outputs.manifestNeeded }}
+          RELEASE_REPAIR: ${{ steps.plan.outputs.releaseRepair }}
+          MISSING_ASSETS: ${{ steps.plan.outputs.missingAssets }}
+          TESTS: ${{ steps.tests.outputs.count }}
+          CHECKS: ${{ steps.live.outputs.checks }}
+          DLL_SHA256: ${{ steps.package.outputs.dll-sha256 }}
+          DIRTY_PATHS: ${{ steps.live.outputs.dirty-paths }}
+          ZIP: ${{ steps.package.outputs.zip }}
+          SHA256: ${{ steps.package.outputs.sha256 }}
+          MD5: ${{ steps.package.outputs.md5 }}
+        run: |
+          python3 scripts/release.py notes "$VERSION" "$TESTS" "$CHECKS" > artifacts/release/release-notes.md
+          {
+            echo "## Jellyfin EDL plugin $VERSION"
+            echo
+            echo "- .NET tests passed: $TESTS"
+            echo "- Live HTTP checks passed on the ZIP's files: $CHECKS (deployed DLL SHA-256 \`$DLL_SHA256\`, uncommitted paths: $DIRTY_PATHS)"
+            echo "- \`$ZIP\`: SHA-256 \`$SHA256\`, MD5 \`$MD5\`"
+            echo "- Release needed: $RELEASE_NEEDED (repair of an existing tag: $RELEASE_REPAIR; missing assets: ${MISSING_ASSETS:-none}). Catalog update needed: $MANIFEST_NEEDED."
+            echo
+            echo '```json'
+            cat artifacts/plan.json
+            echo '```'
+            if [ "$RELEASE_NEEDED" = true ]; then
+              echo
+              echo "### Release notes for v$VERSION (dry run)"
+              echo
+              cat artifacts/release/release-notes.md
+            fi
+            if [ "$MANIFEST_NEEDED" = true ]; then
+              echo
+              echo "### Catalog entry (dry run)"
+              echo
+              if [ "$RELEASE_NEEDED" = true ]; then
+                echo "Publishing takes \`checksum\` from the uploaded asset and \`timestamp\` from the release."
+              else
+                echo "v$VERSION is already released, so publishing takes \`checksum\` and \`timestamp\` from that release, not this build."
+              fi
+              echo
+              echo '```json'
+              python3 scripts/release.py manifest "$VERSION" "artifacts/release/$ZIP" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" --dry-run
+              echo '```'
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload the release files
+        uses: actions/upload-artifact@v7
+        with:
+          name: release-files
+          path: artifacts/release/
+          if-no-files-found: error
+
+      - name: Upload the verification evidence
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: verification-evidence
+          path: |
+            artifacts/plan.json
+            artifacts/test-results/
+            artifacts/verify-run.log
+            artifacts/verify/
+            artifacts/zip-contents/
+          if-no-files-found: warn
+
+  publish:
+    name: Publish the release and catalog entry
+    needs: verify
+    if: >-
+      github.ref == 'refs/heads/main'
+      && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
+      && needs.verify.outputs.publish-needed == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      VERSION: ${{ needs.verify.outputs.version }}
+      TAG: ${{ needs.verify.outputs.tag }}
+      ZIP: Jellyfin.Plugin.Edl-${{ needs.verify.outputs.version }}.zip
+      RELEASE_NEEDED: ${{ needs.verify.outputs.release-needed }}
+      VERIFIED_SHA256: ${{ needs.verify.outputs.sha256 }}
+      VERIFIED_MD5: ${{ needs.verify.outputs.md5 }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: Download the verified release files
+        if: needs.verify.outputs.release-needed == 'true'
+        uses: actions/download-artifact@v8
+        with:
+          name: release-files
+          path: dist
+
+      # Creates the release for this commit, waits for one another run is publishing, leaves a
+      # complete release alone, and completes an incomplete one only when its tag names this
+      # commit. Published assets are never replaced; see scripts/publish-release.sh.
+      - name: Create or complete the GitHub release
+        id: release
+        if: needs.verify.outputs.release-needed == 'true'
+        run: scripts/publish-release.sh "$VERSION" dist 2>&1 | tee -a "$GITHUB_STEP_SUMMARY"
+
+      # A ZIP uploaded by this run must be the exact verified ZIP. A ZIP published earlier keeps
+      # its own bytes, which then supply the catalog checksum.
+      - name: Check the published asset
+        id: asset
+        env:
+          ZIP_SOURCE: ${{ steps.release.outputs.zipSource }}
+        run: |
+          gh release download "$TAG" --pattern "$ZIP" --pattern SHA256SUMS.txt --dir published
+          (cd published && sha256sum --check --strict SHA256SUMS.txt)
+          sha256="$(sha256sum "published/$ZIP" | cut -d ' ' -f 1)"
+          md5="$(md5sum "published/$ZIP" | cut -d ' ' -f 1)"
+          if [ "$ZIP_SOURCE" = verified ] && { [ "$sha256" != "$VERIFIED_SHA256" ] || [ "$md5" != "$VERIFIED_MD5" ]; }; then
+            echo "::error::Published $ZIP ($sha256, $md5) is not the verified build ($VERIFIED_SHA256, $VERIFIED_MD5)"
+            exit 1
+          fi
+          echo "published-at=$(gh release view "$TAG" --json publishedAt --jq .publishedAt)" >> "$GITHUB_OUTPUT"
+          echo "Published $ZIP: SHA-256 $sha256, MD5 $md5" | tee -a "$GITHUB_STEP_SUMMARY"
+
+      # The entry comes from this verified commit and the published asset. The push script then
+      # reapplies it to the latest main on every attempt instead of rebasing generated JSON, so
+      # concurrent release runs each land their entry, in version order.
+      - name: Add the version to the plugin catalog
+        env:
+          PUBLISHED_AT: ${{ steps.asset.outputs.published-at }}
+        run: |
+          mkdir -p artifacts
+          python3 scripts/release.py entry "$VERSION" "published/$ZIP" "$PUBLISHED_AT" > artifacts/catalog-entry.json
+          cat artifacts/catalog-entry.json
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          scripts/push-catalog-entry.sh artifacts/catalog-entry.json 2>&1 | tee -a "$GITHUB_STEP_SUMMARY"

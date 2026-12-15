@@ -11,7 +11,7 @@ The helper has two tiers. Report them separately, because neither proves the oth
 | --- | --- | --- | --- |
 | Unit | `verify.py test` | Authorization, version resolution, selection, exact bytes, and validators through the controller with Jellyfin's managers mocked, plus the fixture contract | That Jellyfin loads the plugin, authenticates the request, or applies its real library access rules |
 | Unit, old glibc | `verify.py test --old-glibc` | The same suite on Rocky Linux 8 (glibc 2.28, one release above .NET 10's 2.27 floor) on the host architecture, where glibc exports `__fxstat` but not `fstat` | Other architectures, or any later glibc |
-| Live | `verify.py run` | A real Jellyfin 12.0.0 server loads this build and answers `GET /Plugins/Edl/ByItem/{itemId}` and `GET /Plugins/Edl/Mcf/ByItem/{itemId}` for two signed-in users, a server API key, and no token | Anything the drive does not request |
+| Live | `verify.py run [--plugin-dir DIR]` | A real Jellyfin 12.0.0 server loads this build, or the prebuilt files in DIR, and answers `GET /Plugins/Edl/ByItem/{itemId}` and `GET /Plugins/Edl/Mcf/ByItem/{itemId}` for two signed-in users, a server API key, and no token | Anything the drive does not request |
 | Interop | `verify.py launch --interop DIR`, `verify.py matrix`, `verify.py cleanup` | The same server serves the files another program (Editarr's `auth --plugin-interop` journey) publishes into DIR, with that program's expected bytes per user, format, and version | Editarr behavior; the caller's journey owns that proof |
 
 Run every command from the repository root. Paths below are relative to it.
@@ -19,6 +19,7 @@ Run every command from the repository root. Paths below are relative to it.
 ```bash
 python3 .github/skills/verify-jellyfin-edl/scripts/verify.py test
 python3 .github/skills/verify-jellyfin-edl/scripts/verify.py run
+python3 .github/skills/verify-jellyfin-edl/scripts/verify.py run --plugin-dir artifacts/packages/Jellyfin.Plugin.Edl
 ```
 
 Exit codes are 0 for pass, 1 for fail, 2 for a missing prerequisite, and 64 for usage. Exit 2 is not a pass.
@@ -39,9 +40,9 @@ The helper names three images in `scripts/instance.py`. Only Jellyfin is pinned 
 
 `verify.py launch` starts one instance and leaves it running. `verify.py run` launches, checks, drives, and always cleans up. Launch does this:
 
-1. Checks Docker and both images. It pulls a missing image once and records the pull.
+1. Checks Docker and both images. It pulls a missing image once and records the pull. With `--plugin-dir` it needs only the Jellyfin image.
 2. Verifies that `tests/fixtures/export-layout-v1/manifest.json` has the pinned SHA-256.
-3. Builds the plugin in Release inside a disposable SDK container from a read-only copy of the checkout. It stages the same four files as `scripts/stage-plugin.sh`.
+3. Builds the plugin in Release inside a disposable SDK container from a read-only copy of the checkout. It stages the same four files as `scripts/stage-plugin.sh`. With `--plugin-dir DIR` it builds nothing and stages every file in DIR byte for byte instead, as described below.
 4. Encodes a two-second synthetic test pattern with the Jellyfin image's own FFmpeg.
 5. Creates two labelled volumes and a container that publishes port 8096 on `127.0.0.1` at a random host port. It mounts the scratch media directory read-only and copies the plugin into `/config/plugins/Jellyfin.Plugin.Edl`.
 6. Waits until `/health` answers `Healthy`, records `/System/Info/Public`, completes the startup wizard with a generated administrator password, and signs in.
@@ -51,6 +52,14 @@ The helper names three images in `scripts/instance.py`. Only Jellyfin is pinned 
 10. Waits until all 23 media paths are media sources of indexed movies, then runs `cat` on each mode 000 fixture file inside the container and records whether the server can read them all as `serverReadsMode000`.
 
 Launch prints the evidence directory and the port.
+
+### Prebuilt plugin
+
+`verify.py run --plugin-dir DIR` and `verify.py launch --plugin-dir DIR` deploy a plugin someone else built, such as the files extracted from a release ZIP, so the checks prove those exact files. DIR must be a real directory, not a symbolic link, that holds only regular files, including `Jellyfin.Plugin.Edl.dll`, `.deps.json`, `.pdb`, and `.xml`. Anything else, such as a missing file, exits 64 before any evidence is written. Every file in DIR is copied into the plugin folder, so `LICENSE` from the ZIP is deployed too.
+
+`run.json` records `pluginSource` (`prebuilt` or `build`), `pluginDir`, `pluginSha256` for the DLL, and `pluginFiles` with each staged file's SHA-256. Doctor's `deployed DLL is this build` check compares the DLL inside the container with `pluginSha256`, and its `detail` holds the deployed hash. The release workflow fails unless that hash equals the DLL in the ZIP it publishes. `run` also prints a `plugin:` line with the source, folder, and DLL hash.
+
+The `run.json` commit and `dirtyPaths` still describe the checkout, which supplies the fixtures and the drive, not the plugin files.
 
 ### Interop launch
 
@@ -106,7 +115,7 @@ The tokens and API key live only in `secrets.json` (mode 0600) in the run's scra
 
 Each run writes `artifacts/verify/<run-id>/`. The `artifacts/` directory is ignored by Git. Evidence files are ordinary files (mode 0644) and hold no secrets.
 
-- `run.json` holds the run ID, the plugin commit, the count of uncommitted paths, the image IDs, the container and volume names, the port, the scratch path and its device and inode (`scratchIdentity`), the plugin DLL hash, any `error`, and the cleanup state `redacted` and `stopped`.
+- `run.json` holds the run ID, the plugin commit, the plugin source and file hashes, the count of uncommitted paths, the image IDs, the container and volume names, the port, the scratch path and its device and inode (`scratchIdentity`), the plugin DLL hash, any `error`, and the cleanup state `redacted` and `stopped`.
 - `doctor.json` and `drive.json` hold each check and each request with its status, content type, `Cache-Control`, `ETag`, and body hash.
 - `server-public.json`, `items.json`, and `library.json` record the server, the user IDs, the indexed item and media source IDs, `serverReadsMode000`, and the synthetic files.
 - `build.log`, `docker.log`, and `jellyfin.log` hold the build, every Docker command, and the server log.

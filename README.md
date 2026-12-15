@@ -191,6 +191,8 @@ runtime.
 
 - `src/Jellyfin.Plugin.Edl/`: plugin implementation
 - `tests/Jellyfin.Plugin.Edl.Tests/`: unit tests
+- `scripts/release.py`: release planning, notes, and catalog entries (tests in `scripts/test_release.py`)
+- `CHANGELOG.md`: release summaries and catalog changelog lines
 - `PLAN.md`: wave-based execution plan
 
 ## Build and Test (Docker)
@@ -277,7 +279,10 @@ Create a distributable plugin zip:
 ./scripts/package-plugin.sh
 ```
 
-This writes output to `artifacts/packages/Jellyfin.Plugin.Edl.zip`.
+This writes output to `artifacts/packages/Jellyfin.Plugin.Edl.zip`, with its files
+in `artifacts/packages/Jellyfin.Plugin.Edl/`. The ZIP is byte-reproducible: the
+same commit and .NET SDK give the same bytes. Entries are sorted, use mode 0644,
+and carry the HEAD commit time, or `SOURCE_DATE_EPOCH` when set.
 
 Stop services:
 
@@ -285,14 +290,41 @@ Stop services:
 docker compose down
 ```
 
-## Publishing Catalog Updates
+## Releasing
 
-Upload the plugin ZIP to a public, versioned GitHub release, then add its entry
-at the top of `versions` in [`manifest.json`](manifest.json). Match `version` to
-the DLL's four-part assembly version and set `targetAbi` to the Jellyfin ABI
-used to build it. Set `sourceUrl` to the tagged release asset and compute
-`checksum` from that exact ZIP with `openssl dgst -md5 <plugin-zip>`. Keep the
-existing entries so Jellyfin can offer earlier compatible versions.
+The [Release workflow](.github/workflows/release.yml) publishes releases and
+catalog updates.
+
+1. Bump `<Version>` in `src/Jellyfin.Plugin.Edl/Jellyfin.Plugin.Edl.csproj`.
+2. Add a `## <version>` section at the top of [`CHANGELOG.md`](CHANGELOG.md).
+   Its first paragraph is the one-line catalog changelog, and the whole section
+   opens the release notes.
+3. Open a pull request. CI runs the release tooling and .NET tests, packages the
+   ZIP, live-checks the files extracted from it on a disposable Jellyfin server,
+   and dry-runs the release notes and catalog entry in the job summary. It fails
+   if the version has no CHANGELOG section, is not above every version tagged in
+   the commit's history, or is below the previous commit's version. A delayed run
+   still publishes its version after a later one; the catalog stays in order.
+4. Merge. On `main`, the workflow tags `v<version>`, creates the GitHub release
+   with the tested ZIP and `SHA256SUMS.txt`, and commits the
+   [`manifest.json`](manifest.json) entry with the uploaded ZIP's MD5 checksum.
+   If another release pushes to `main` first, the entry is reapplied to the
+   latest `main` and retried, keeping `versions` newest first.
+
+Every commit merged to `main` gets its own run, so merging several version bumps
+in quick succession publishes each of them. Runs for the same version are safe
+together: the first creates the release, and later runs wait for a draft, find
+the complete release, and only add a missing catalog entry.
+
+If a step failed partway, run the workflow manually on `main` (**Actions →
+Release → Run workflow**). A missing catalog entry is added from the existing
+release asset. A tag without a release, or a release missing its ZIP or
+`SHA256SUMS.txt`, is completed, but only when the tag points at the commit being
+built. Existing assets are never replaced. A missing `SHA256SUMS.txt` is derived
+from the published ZIP if it holds the tested DLL. A missing ZIP is uploaded
+only if the rebuilt one matches the published checksum. Each
+step skips work that is already done, so rerunning is safe.
+`python3 scripts/release.py --help` lists the steps it automates.
 
 ## Notes and Limitations
 
